@@ -219,3 +219,174 @@ async fn a_persisted_compound_fact_survives_a_reload() {
         .await
         .assert_json(&json!([{ "functor": "circle", "args": [3] }]));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Retracting clauses: the scryer revision has to get this right
+// ---------------------------------------------------------------------------------------------
+
+mod retract {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use charon::prolog::{Answer, Interpreter};
+    use serde_json::{Value, json};
+
+    const STRINGS: &str =
+        ":- dynamic(s/2).\ns(\"m1\", \"x\").\ns(\"m2\", unknown).\ns(\"m3\", \"y\").\n";
+    const HOLDS: &str = ":- dynamic(holds/4).\n\
+        holds(ann, lead, 2022, 1.0).\n\
+        holds(bob, member, 2023, 0.5).\n\
+        holds(cy, lead, 2025, 0.65).\n";
+
+    /// Consults `source` into a fresh machine and runs `goals` in order, each on a plain
+    /// `std::thread` so that a goal which never returns fails the test instead of hanging it. A
+    /// thread left spinning does not keep the test binary from exiting.
+    fn run(source: &str, goals: &[&str]) -> Vec<Vec<Answer>> {
+        let source = source.to_string();
+        let goals: Vec<String> = goals.iter().map(|goal| goal.to_string()).collect();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let interpreter = Interpreter::pool(&source, 1);
+            for goal in goals {
+                let answers = interpreter.query(&goal).expect("the goal should not raise");
+                if sender.send(answers).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut results = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(10)) {
+                Ok(answers) => results.push(answers),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return results,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("goal #{} never returned", results.len() + 1)
+                }
+            }
+        }
+    }
+
+    fn held(answers: &[Answer]) -> bool {
+        !answers.is_empty()
+    }
+
+    fn bound(answers: &[Answer], variable: &str) -> Value {
+        answers
+            .first()
+            .and_then(|answer| answer.binding(variable))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn a_lookup_after_retracting_the_last_clause_answers() {
+        // Before scryer `cbb0ed24` this looped forever: the dead clause stayed reachable through
+        // an index on a string argument (at `295a642`, on any argument but the first).
+        let results = run(
+            STRINGS,
+            &[
+                "retract(s(\"m3\", _)).",
+                "\\+ s(\"m3\", _).",
+                "s(\"m3\", _).",
+            ],
+        );
+        assert!(held(&results[0]));
+        assert!(held(&results[1]));
+        assert!(!held(&results[2]));
+    }
+
+    #[test]
+    fn a_lookup_in_the_same_goal_as_the_retraction_answers() {
+        let results = run(STRINGS, &["retract(s(\"m3\", _)), \\+ s(\"m3\", _)."]);
+        assert!(held(&results[0]));
+    }
+
+    #[test]
+    fn retract_removes_the_clause_it_matched_and_no_other() {
+        // A later revision stopped hanging but removed `ann` here instead of `cy`.
+        let results = run(
+            HOLDS,
+            &[
+                "retract(holds(cy, _, _, _)).",
+                "findall(N, holds(N, _, _, _), Names).",
+                "findall(N, holds(N, lead, 2025, _), Names).",
+                "findall(N, holds(N, _, _, 0.65), Names).",
+            ],
+        );
+        assert!(held(&results[0]));
+        assert_eq!(bound(&results[1], "Names"), json!(["ann", "bob"]));
+        assert_eq!(bound(&results[2], "Names"), json!([]));
+        assert_eq!(bound(&results[3], "Names"), json!([]));
+    }
+
+    #[test]
+    fn retractall_of_the_last_clause_leaves_lookups_answering() {
+        let results = run(
+            HOLDS,
+            &[
+                "retractall(holds(cy, _, _, _)).",
+                "findall(N, holds(N, lead, _, _), Names).",
+            ],
+        );
+        assert!(held(&results[0]));
+        assert_eq!(bound(&results[1], "Names"), json!(["ann"]));
+    }
+
+    #[test]
+    fn retracting_an_asserted_clause_leaves_lookups_answering() {
+        let results = run(
+            STRINGS,
+            &[
+                "assertz(s(\"zz\", \"q\")).",
+                "retract(s(\"zz\", _)).",
+                "findall(V, s(_, V), Vs).",
+                "\\+ s(_, \"q\").",
+            ],
+        );
+        assert!(held(&results[1]));
+        assert_eq!(bound(&results[2], "Vs"), json!(["x", "unknown", "y"]));
+        assert!(held(&results[3]));
+    }
+
+    #[test]
+    fn retracting_a_middle_clause_or_every_clause_is_exact() {
+        let middle = run(
+            HOLDS,
+            &[
+                "retract(holds(bob, _, _, _)).",
+                "findall(N, holds(N, _, _, _), Names).",
+                "findall(N, holds(N, member, _, _), Names).",
+            ],
+        );
+        assert_eq!(bound(&middle[1], "Names"), json!(["ann", "cy"]));
+        assert_eq!(bound(&middle[2], "Names"), json!([]));
+
+        let every = run(
+            HOLDS,
+            &[
+                "( retract(holds(_, _, _, _)), fail ; true ).",
+                "findall(N, holds(N, lead, _, _), Names).",
+                "assertz(holds(dee, lead, 2026, 0.1)).",
+                "findall(N, holds(N, lead, _, _), Names).",
+            ],
+        );
+        assert_eq!(bound(&every[1], "Names"), json!([]));
+        assert_eq!(bound(&every[3], "Names"), json!(["dee"]));
+    }
+
+    #[test]
+    fn retracting_the_last_clause_then_asserting_another_is_exact() {
+        let results = run(
+            HOLDS,
+            &[
+                "retract(holds(cy, _, _, _)).",
+                "assertz(holds(dee, lead, 2026, 0.1)).",
+                "findall(N, holds(N, lead, _, _), Names).",
+                "findall(N, holds(N, _, 2025, _), Names).",
+            ],
+        );
+        assert_eq!(bound(&results[2], "Names"), json!(["ann", "dee"]));
+        assert_eq!(bound(&results[3], "Names"), json!([]));
+    }
+}

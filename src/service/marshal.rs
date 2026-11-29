@@ -28,8 +28,16 @@ use crate::prolog::{Type, quote_atom, quote_string};
 /// output declared `bool` and bound to something else is a defective knowledge base, and
 /// guessing what it meant would hide the defect rather than report it; the value is passed
 /// through as it came so that what is wrong stays visible.
+///
+/// `string` has the mirror-image problem. In scryer `""` *is* `[]`, so an empty string reaches
+/// `to_json` as an empty list and would leave as `[]` where the schema says `"type": "string"`.
+/// For an argument declared `string`, an empty array can only be the empty string.
 pub fn json_for(value: Value, declared: &Type) -> Value {
     match declared {
+        Type::Text => match value {
+            Value::Array(items) if items.is_empty() => Value::String(String::new()),
+            other => other,
+        },
         Type::Boolean => match value.as_str() {
             Some("true") => Value::Bool(true),
             Some("false") => Value::Bool(false),

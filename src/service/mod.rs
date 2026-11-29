@@ -16,6 +16,7 @@ mod schema;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
@@ -41,6 +42,21 @@ pub type SharedConfig = Arc<Config>;
 /// would materialise solutions into a `Vec` forever while holding the machine's lock.
 pub const DEFAULT_MAX_SOLUTIONS: usize = 1000;
 
+/// How long one call may run before it is answered as interrupted.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many queries may be left running past their deadline before the process gives up.
+///
+/// A query that overruns cannot be stopped — scryer offers no way to interrupt a running goal
+/// from outside — so its thread is abandoned, still spinning, and fresh machines take over. Each
+/// one costs a core for the rest of the process's life, so after this many the server stops and
+/// leaves restarting it to whoever supervises it.
+pub const MAX_ABANDONED_QUERIES: usize = 4;
+
+/// Why a server stopped once [`Service::exhausted`] resolved. One sentence, for every transport.
+pub const EXHAUSTED: &str = "stopping: too many queries ran past their deadline and are still \
+                             running; restart the server";
+
 /// How a [`Service`] should treat its knowledge base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -58,6 +74,10 @@ pub struct Config {
     /// every other. Ignored for a knowledge base that modifies itself, where a second machine
     /// would simply be wrong.
     pub interpreters: usize,
+    /// How long one call may run, or `None` for no deadline.
+    ///
+    /// The solution cap bounds a goal that keeps answering; this bounds one that never does.
+    pub timeout: Option<Duration>,
 }
 
 impl Default for Config {
@@ -66,6 +86,7 @@ impl Default for Config {
             persist: false,
             max_solutions: Some(DEFAULT_MAX_SOLUTIONS),
             interpreters: default_interpreters(),
+            timeout: Some(DEFAULT_TIMEOUT),
         }
     }
 }
@@ -139,6 +160,9 @@ pub struct Service {
     /// queue behind the same handful of machines. Holding the excess here keeps the waiting in
     /// the runtime, where it costs a task rather than a thread.
     queries: Arc<tokio::sync::Semaphore>,
+    /// How many queries were abandoned at their deadline, still running. See
+    /// [`MAX_ABANDONED_QUERIES`].
+    abandoned: tokio::sync::watch::Sender<usize>,
     /// Shared with every catalog this service builds, so the settings exist once and a reload
     /// cannot rebuild under different ones.
     config: SharedConfig,
@@ -169,6 +193,7 @@ impl Service {
         Ok(Service {
             path,
             queries: Arc::new(tokio::sync::Semaphore::new(config.interpreter_count())),
+            abandoned: tokio::sync::watch::Sender::new(0),
             catalog: RwLock::new(Arc::new(catalog)),
             config,
             persistence,
@@ -209,14 +234,28 @@ impl Service {
         let knowledge_base = KnowledgeBase::load(&self.path).map_err(StartupError::Io)?;
         let catalog = Catalog::build(&knowledge_base, &self.config)?;
 
-        if let Some(persistence) = &self.persistence {
+        // The catalog is swapped while the persistence lock is held, so a query that finishes
+        // against the old machine sees either both the old file and the old catalog or both new
+        // ones — never the new file with a catalog that still looks current.
+        let persistence = self.persistence.as_ref().map(|persistence| {
             let mut persistence = persistence.lock();
             persistence.dynamic_predicates = knowledge_base.dynamic_predicates();
             persistence.knowledge_base = knowledge_base;
-        }
-
+            persistence
+        });
         *self.catalog.write() = Arc::new(catalog);
+        drop(persistence);
         Ok(())
+    }
+
+    /// Resolves once so many queries have been abandoned that the process should stop. Never
+    /// resolves otherwise.
+    pub async fn exhausted(&self) {
+        let mut abandoned = self.abandoned.subscribe();
+        // The sender lives as long as `self`, so waiting cannot fail.
+        let _ = abandoned
+            .wait_for(|count| *count >= MAX_ABANDONED_QUERIES)
+            .await;
     }
 
     /// Runs the operation named `name` against `catalog`, with the given typed arguments.
@@ -260,8 +299,20 @@ impl Service {
 
         // Runs regardless of the outcome: `assertz`/`retract` commit to the live machine as soon
         // as they run, even if a later goal in the same query fails or throws.
+        //
+        // Except when this catalog is no longer the current one. That is a query which outlived
+        // its deadline: its caller was told it did not finish, and fresh machines have taken
+        // writes since, which syncing this one would overwrite.
         if let Some(persistence) = &self.persistence {
-            persistence.lock().sync(catalog.interpreter());
+            let mut persistence = persistence.lock();
+            if self.catalog.read().revision() == catalog.revision() {
+                persistence.sync(catalog.interpreter());
+            } else {
+                tracing::warn!(
+                    operation = name,
+                    "a query finished after its deadline; its changes are discarded"
+                );
+            }
         }
 
         let (answers, truncated) = answers?;
@@ -278,6 +329,52 @@ impl Service {
         })
     }
 
+    /// The keys that more than one row of a collection shares, as `(collection, key)` with the
+    /// key as JSON (one value, or an array for a key of several columns).
+    ///
+    /// Such a member is ambiguous: `GET` answers its first row, `PUT` collapses them all into one
+    /// and `DELETE` removes them all. Worth saying at startup rather than discovering on a write.
+    pub fn shared_keys(&self) -> Vec<(String, Value)> {
+        let catalog = self.catalog();
+        let mut shared = Vec::new();
+        for collection in catalog.collections() {
+            let Ok(outcome) =
+                self.call_blocking(&catalog, &collection.list_operation(), &Map::new())
+            else {
+                continue;
+            };
+            let Value::Array(rows) = outcome.value else {
+                continue;
+            };
+            let keys: Vec<&String> = collection.key().map(|column| &column.name).collect();
+            let key_of = |row: &Value| -> Value {
+                let parts: Vec<Value> = match row {
+                    // Several columns answer as an object; a single column, bare.
+                    Value::Object(columns) => keys
+                        .iter()
+                        .map(|name| columns.get(*name).cloned().unwrap_or(Value::Null))
+                        .collect(),
+                    bare => vec![bare.clone()],
+                };
+                match <[Value; 1]>::try_from(parts) {
+                    Ok([only]) => only,
+                    Err(parts) => Value::Array(parts),
+                }
+            };
+            let mut seen: Vec<Value> = Vec::new();
+            for key in rows.iter().map(key_of) {
+                if seen.contains(&key) {
+                    if !shared.contains(&(collection.name().to_string(), key.clone())) {
+                        shared.push((collection.name().to_string(), key));
+                    }
+                } else {
+                    seen.push(key);
+                }
+            }
+        }
+        shared
+    }
+
     /// Every value in `domain`, asked of the live knowledge base.
     ///
     /// Answered per request rather than from a cache because a `dynamic` domain changes as facts
@@ -287,13 +384,9 @@ impl Service {
         catalog: Arc<Catalog>,
         domain: Domain,
     ) -> Vec<Value> {
-        let permit = Arc::clone(&self.queries).acquire_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            catalog.domain_values(&domain)
-        })
-        .await
-        .unwrap_or_default()
+        self.run_blocking("completion", move || catalog.domain_values(&domain))
+            .await
+            .unwrap_or_default()
     }
 
     /// [`Service::call_blocking`], moved off the async runtime's worker threads.
@@ -308,16 +401,76 @@ impl Service {
         name: String,
         arguments: Map<String, Value>,
     ) -> Result<Outcome, CallError> {
+        let service = Arc::clone(&self);
+        let label = name.clone();
+        self.run_blocking(&label, move || {
+            service.call_blocking(&catalog, &name, &arguments)
+        })
+        .await?
+    }
+
+    /// Runs `job` on a blocking thread, within the deadline.
+    ///
+    /// The permit is held here, by the waiting task, and not by the job: a job abandoned at its
+    /// deadline keeps its thread, but must not keep a slot that every later query waits for.
+    async fn run_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        label: &str,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, CallError> {
         let permit = Arc::clone(&self.queries).acquire_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            self.call_blocking(&catalog, &name, &arguments)
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "the query task did not finish");
-            Err(CallError::Interrupted)
-        })
+        let task = tokio::task::spawn_blocking(job);
+        let finished = match self.config.timeout {
+            Some(limit) => tokio::time::timeout(limit, task).await.ok(),
+            None => Some(task.await),
+        };
+        drop(permit);
+
+        match finished {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(error)) => {
+                tracing::error!(%error, operation = label, "the query task did not finish");
+                Err(CallError::Interrupted)
+            }
+            None => {
+                self.abandon(label).await;
+                Err(CallError::Interrupted)
+            }
+        }
+    }
+
+    /// Gives up on a query that overran its deadline: its thread is left running, and the
+    /// machine it holds is replaced by reloading, so later queries do not queue behind it.
+    ///
+    /// Without `--persist`, the reload starts from the file, so facts asserted at runtime are
+    /// lost; with it, the file already holds every change up to the last call that finished.
+    async fn abandon(self: &Arc<Self>, label: &str) {
+        let mut abandoned = 0;
+        self.abandoned.send_modify(|count| {
+            *count += 1;
+            abandoned = *count;
+        });
+        tracing::error!(
+            operation = label,
+            timeout = ?self.config.timeout,
+            abandoned,
+            limit = MAX_ABANDONED_QUERIES,
+            "a query did not finish in time; its thread is abandoned and the knowledge base reloaded"
+        );
+        // At the limit the process is about to stop; rebuilding the machines first would only
+        // delay this answer, perhaps past the shutdown grace period.
+        if abandoned >= MAX_ABANDONED_QUERIES {
+            return;
+        }
+        let service = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || service.reload()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(
+                %error,
+                "could not reload after a timeout; the stuck machine is still serving"
+            ),
+            Err(error) => tracing::error!(%error, "could not reload after a timeout"),
+        }
     }
 }
 

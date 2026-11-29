@@ -18,7 +18,13 @@ pub async fn serve_stdio(server: Arc<Server>) -> std::io::Result<()> {
     tracing::info!("serving MCP over stdio");
 
     loop {
-        let line = match lines.next_line().await {
+        let next = tokio::select! {
+            next = lines.next_line() => next,
+            () = server.service.exhausted() => {
+                return Err(std::io::Error::other(crate::service::EXHAUSTED));
+            }
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(error) => {

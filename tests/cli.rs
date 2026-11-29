@@ -263,3 +263,180 @@ fn check_names_the_operations_it_is_withholding() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("withheld"), "{stdout}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// A process that always stops
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod stopping {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::CHARON;
+    use super::common::Scratch;
+
+    const SPIN: &str = "%! spin is det.\nspin :- spin.\n\n%! ready is det.\nready.\n";
+
+    /// A running `charon http`, killed when dropped if it has not stopped by itself.
+    struct Server {
+        child: Child,
+        port: u16,
+        log: BufReader<ChildStderr>,
+        _scratch: Scratch,
+    }
+
+    impl Server {
+        /// Starts a server on a port of the kernel's choosing, read back from its own `listening`
+        /// line: probing for a free port first races every other test doing the same, and a
+        /// readiness check can then succeed against another test's server.
+        fn start(label: &str, extra: &[&str]) -> Server {
+            let scratch = Scratch::new(label, SPIN);
+            let mut child = Command::new(CHARON)
+                .args(["http", scratch.0.to_str().unwrap(), "--port", "0"])
+                .args(extra)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = BufReader::new(child.stderr.take().unwrap());
+            let mut line = String::new();
+            let port = loop {
+                line.clear();
+                assert!(
+                    log.read_line(&mut line).unwrap() > 0,
+                    "exited before listening"
+                );
+                if !line.contains("listening") {
+                    continue;
+                }
+                let after = &line[line.find("127.0.0.1:").expect(&line) + "127.0.0.1:".len()..];
+                let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+                break digits.parse().expect(&line);
+            };
+            Server {
+                child,
+                port,
+                log,
+                _scratch: scratch,
+            }
+        }
+
+        /// The status line of `GET path`, or what went wrong.
+        fn get(&self, path: &str) -> String {
+            let exchange = || -> std::io::Result<String> {
+                let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )?;
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                Ok(response.lines().next().unwrap_or_default().to_string())
+            };
+            exchange().unwrap_or_else(|error| format!("error: {error}"))
+        }
+
+        /// Sends `GET path` and does not wait for the answer.
+        fn send(&self, path: &str) -> TcpStream {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            stream
+        }
+
+        fn terminate(&self) {
+            Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status()
+                .unwrap();
+        }
+
+        fn exit_within(&mut self, limit: Duration) -> Option<ExitStatus> {
+            let started = Instant::now();
+            while started.elapsed() < limit {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        }
+
+        /// Everything logged after the `listening` line; call once the process has exited.
+        fn stderr(&mut self) -> String {
+            let mut text = String::new();
+            let _ = self.log.read_to_string(&mut text);
+            text
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn sigterm_stops_a_server_whose_query_never_ends() {
+        // No deadline at all, so the goal holds its thread for good — the case that used to need
+        // SIGKILL. The grace period ends the wait for it, and the runtime does not wait either.
+        let mut server = Server::start("stop_sigterm", &["--timeout", "0"]);
+        let _pending = server.send("/spin");
+        std::thread::sleep(Duration::from_millis(500));
+
+        server.terminate();
+        let status = server.exit_within(Duration::from_secs(20));
+        assert!(status.is_some(), "still running after SIGTERM");
+    }
+
+    #[test]
+    fn a_server_stops_once_too_many_queries_overran_their_deadline() {
+        let mut server = Server::start("stop_exhausted", &["--timeout", "1"]);
+        for attempt in 1..=4 {
+            let status = server.get("/spin");
+            if !status.contains("500") {
+                let _ = server.exit_within(Duration::from_secs(20));
+                panic!("attempt {attempt}: {status:?}\n{}", server.stderr());
+            }
+        }
+
+        let status = server
+            .exit_within(Duration::from_secs(20))
+            .expect("still running after four abandoned queries");
+        let log = server.stderr();
+        assert!(!status.success(), "{status:?}\n{log}");
+        assert!(log.contains("too many queries"), "{log}");
+    }
+
+    #[test]
+    fn a_server_keeps_answering_after_one_query_overran() {
+        let mut server = Server::start("stop_recovers", &["--timeout", "2"]);
+        let spun = server.get("/spin");
+        assert!(spun.contains("500"), "{spun:?}");
+        let ready = server.get("/ready");
+        if !ready.contains("200") {
+            server.terminate();
+            let _ = server.exit_within(Duration::from_secs(20));
+            panic!("{ready:?}\n{}", server.stderr());
+        }
+    }
+}
+
+#[test]
+fn check_warns_about_rows_that_share_a_key() {
+    let scratch = common::Scratch::new(
+        "check_shared_keys",
+        ":- dynamic(journal/2).\n\n%! journal(-Journal:string, -ISSN:string) is multi.\n%\n\
+         %   @collection journal key(Journal)\n\
+         journal(\"Sensors\", \"a\").\njournal(\"Other\", \"1\").\njournal(\"Sensors\", \"b\").\n",
+    );
+    let output = run(&["check", scratch.0.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let log = stderr_of(&output);
+    assert!(log.contains("several rows share this key"), "{log}");
+    assert!(log.contains("Sensors"), "{log}");
+    assert!(!log.contains("Other"), "{log}");
+}

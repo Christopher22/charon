@@ -19,6 +19,10 @@ use super::term::quote_atom;
 pub struct DynamicPredicate {
     pub name: String,
     pub arity: usize,
+    /// The argument positions its PlDoc line declares `string`. In scryer `""` *is* `[]`, so a
+    /// fact holding an empty string would otherwise be written back as `[]`; at these positions
+    /// it is written as `""`.
+    pub strings: Vec<usize>,
 }
 
 impl DynamicPredicate {
@@ -33,6 +37,45 @@ impl DynamicPredicate {
         let variables: Vec<String> = (0..self.arity).map(|index| format!("V{index}")).collect();
         format!("{name}({})", variables.join(","))
     }
+
+    /// Goals that render the fact bound to [`Self::call_goal`]'s variables as source text in `S`:
+    /// quoted, `double_quotes(true)`, and with `""` rather than `[]` at a `string` position.
+    ///
+    /// Shared by [`live_facts`] and [`canonicalize`], so a fact in the machine and the same fact
+    /// in the file always render identically.
+    fn render_goal(&self) -> String {
+        let name = quote_atom(&self.name);
+        let rendered = match self.arity {
+            0 => name,
+            arity => {
+                let arguments: Vec<String> = (0..arity)
+                    .map(|index| match self.strings.contains(&index) {
+                        true => format!("W{index}"),
+                        false => format!("V{index}"),
+                    })
+                    .collect();
+                format!("{name}({})", arguments.join(","))
+            }
+        };
+        let empties: String = self
+            .strings
+            .iter()
+            .map(|index| {
+                format!("( V{index} == [] -> W{index} = {EMPTY_STRING} ; W{index} = V{index} ), ")
+            })
+            .collect();
+        format!(
+            "{empties}charsio:write_term_to_chars({rendered}, [quoted(true), double_quotes(true)], S)"
+        )
+    }
+}
+
+/// Stands in for an empty string while a fact is rendered, and is replaced by `""` afterwards:
+/// `write_term` has no way to print `[]` as `""` at one argument and not at another.
+const EMPTY_STRING: &str = "'$charon_empty_string'";
+
+fn restore_empty_strings(rendered: &str) -> String {
+    rendered.replace(EMPTY_STRING, "\"\"")
 }
 
 /// Scans a knowledge base's source text for `:- dynamic(...).` directives (also accepting the
@@ -61,6 +104,7 @@ pub(super) fn parse_dynamic_directives(source: &str) -> Vec<DynamicPredicate> {
                 predicates.push(DynamicPredicate {
                     name: captured[1].to_string(),
                     arity,
+                    strings: Vec::new(),
                 });
             }
         }
@@ -166,13 +210,12 @@ fn count_arguments(arguments: &str) -> usize {
 }
 
 /// Asks the running `interpreter` for every fact currently satisfying `predicate`, each rendered
-/// as quoted, `double_quotes(true)` Prolog source text (e.g. `example("a")`) — the same rendering
-/// [`canonicalize`] uses for existing source lines, so the two are directly comparable.
+/// as source text by [`DynamicPredicate::render_goal`] — the same rendering [`canonicalize`] uses
+/// for existing source lines, so the two are directly comparable.
 pub(super) fn live_facts(interpreter: &Interpreter, predicate: &DynamicPredicate) -> Vec<String> {
     let goal = predicate.call_goal();
-    let query = format!(
-        "findall(S, ({goal}, charsio:write_term_to_chars({goal}, [quoted(true), double_quotes(true)], S)), Facts)."
-    );
+    let render = predicate.render_goal();
+    let query = format!("findall(S, ({goal}, {render}), Facts).");
 
     let Ok(answers) = interpreter.query(&query) else {
         return Vec::new();
@@ -183,23 +226,28 @@ pub(super) fn live_facts(interpreter: &Interpreter, predicate: &DynamicPredicate
     };
     items
         .iter()
-        .filter_map(|item| item.as_str().map(String::from))
+        .filter_map(|item| item.as_str().map(restore_empty_strings))
         .collect()
 }
 
-/// Renders a raw term of source text (a fact line minus its trailing `.`) the way [`live_facts`]
-/// renders currently-true facts, so the two can be compared by string equality regardless of how
-/// the original source spelled it. `None` if `term_text` is not parseable Prolog.
-pub(super) fn canonicalize(interpreter: &Interpreter, term_text: &str) -> Option<String> {
-    let query = format!(
-        "Term = ({term_text}), charsio:write_term_to_chars(Term, [quoted(true), double_quotes(true)], S)."
-    );
+/// Renders a raw term of source text (a fact line of `predicate` minus its trailing `.`) the way
+/// [`live_facts`] renders currently-true facts, so the two can be compared by string equality
+/// regardless of how the original source spelled it. `None` if `term_text` is not parseable
+/// Prolog, or not a fact of `predicate`.
+pub(super) fn canonicalize(
+    interpreter: &Interpreter,
+    predicate: &DynamicPredicate,
+    term_text: &str,
+) -> Option<String> {
+    let goal = predicate.call_goal();
+    let render = predicate.render_goal();
+    let query = format!("{goal} = ({term_text}), {render}.");
     let answers = interpreter.query(&query).ok()?;
     answers
         .first()
         .and_then(|answer| answer.binding("S"))
         .and_then(Value::as_str)
-        .map(String::from)
+        .map(restore_empty_strings)
 }
 
 #[cfg(test)]
@@ -210,6 +258,7 @@ mod tests {
         DynamicPredicate {
             name: name.to_string(),
             arity,
+            strings: Vec::new(),
         }
     }
 

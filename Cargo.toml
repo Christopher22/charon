@@ -1,6 +1,6 @@
 [package]
 name = "charon"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Expose a Prolog knowledge base as an HTTP/JSON API or as an MCP server, described by PlDoc comments."
@@ -10,11 +10,12 @@ publish = false
 axum = "0.8.9"
 clap = { version = "4.6.6", features = ["derive"] }
 parking_lot = "0.12.5"
+percent-encoding = "2.3.2"
 regex = "1.13.1"
-scryer-prolog = { git = "https://github.com/mthom/scryer-prolog.git", default-features = false, rev = "295a642" }
+scryer-prolog = { git = "https://codeberg.org/mthom/scryer-prolog.git", default-features = false, rev = "46d96012" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "io-std", "io-util", "macros", "signal", "sync"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "io-std", "io-util", "macros", "signal", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 

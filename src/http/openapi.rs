@@ -145,31 +145,30 @@ fn request_body(operation: &Operation) -> Option<Value> {
     if !carries_a_body(operation.verb()) {
         return None;
     }
-    let body: Vec<&Param> = operation
-        .inputs()
-        .filter(|param| !operation.path_parameters().contains(&param.name))
-        .collect();
-    if body.is_empty() {
-        return None;
-    }
-
-    let properties: Map<String, Value> = body
-        .iter()
-        .map(|param| (param.name.clone(), param.schema.clone()))
-        .collect();
-    let required: Vec<&String> = properties.keys().collect();
+    // A member write takes what the member's GET answers, so it is described by the same rule.
+    let schema = match operation.takes_a_representation() {
+        true => operation.representation_schema()?,
+        false => {
+            let body: Vec<&Param> = operation.body_inputs().collect();
+            if body.is_empty() {
+                return None;
+            }
+            let properties: Map<String, Value> = body
+                .iter()
+                .map(|param| (param.name.clone(), param.schema.clone()))
+                .collect();
+            let required: Vec<&String> = properties.keys().collect();
+            json!({
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            })
+        }
+    };
     Some(json!({
         "required": true,
-        "content": {
-            "application/json": {
-                "schema": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                    "additionalProperties": false,
-                }
-            }
-        },
+        "content": { "application/json": { "schema": schema } },
     }))
 }
 

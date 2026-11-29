@@ -106,13 +106,14 @@ impl Collection {
         }
     }
 
-    /// Reads a member's key, as it appears in a URL path or a `charon://` URI, into the
-    /// arguments the item routes expect.
+    /// Reads a member's key, undecoded as it appears in a URL path or a `charon://` URI, into
+    /// the arguments the item routes expect.
     ///
     /// Both transports address a member by the same text, so both read it here: `/x/null` and
-    /// `charon://collection/x/null` cannot disagree about whether that is an atom or a JSON null.
-    pub fn key_arguments(&self, key: &str) -> Result<Map<String, Value>, KeyError> {
-        let segments: Vec<&str> = key.split('/').collect();
+    /// `charon://collection/x/null` cannot disagree about whether that is an atom or a JSON null,
+    /// nor `/x/a%2Fb` and `charon://collection/x/a%2Fb` about whether that is one column.
+    pub fn key_arguments(&self, raw: &str) -> Result<Map<String, Value>, KeyError> {
+        let segments = coerce::key_segments(raw).map_err(KeyError::Encoding)?;
         if segments.len() != self.key.len() {
             return Err(KeyError::WrongLength {
                 expected: self.key.len(),
@@ -121,13 +122,14 @@ impl Collection {
         }
 
         let mut arguments = Map::new();
-        for (column, raw) in self.key().zip(segments) {
-            let value = coerce::value_from_text(&column.declared_type, raw).map_err(|message| {
-                KeyError::Invalid {
-                    argument: column.name.clone(),
-                    message,
-                }
-            })?;
+        for (column, text) in self.key().zip(segments) {
+            let value =
+                coerce::value_from_text(&column.declared_type, &text).map_err(|message| {
+                    KeyError::Invalid {
+                        argument: column.name.clone(),
+                        message,
+                    }
+                })?;
             arguments.insert(column.name.clone(), value);
         }
         Ok(arguments)
@@ -146,8 +148,16 @@ fn route_name(collection: &str, role: &str) -> String {
 /// Why a member's key could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyError {
-    WrongLength { expected: usize, found: usize },
-    Invalid { argument: String, message: String },
+    WrongLength {
+        expected: usize,
+        found: usize,
+    },
+    Invalid {
+        argument: String,
+        message: String,
+    },
+    /// A segment's percent-encoding does not decode to UTF-8.
+    Encoding(String),
 }
 
 impl fmt::Display for KeyError {
@@ -158,6 +168,7 @@ impl fmt::Display for KeyError {
                 "this collection is keyed on {expected} column(s), but {found} were given"
             ),
             KeyError::Invalid { argument, message } => write!(f, "`{argument}`: {message}"),
+            KeyError::Encoding(message) => f.write_str(message),
         }
     }
 }
@@ -252,21 +263,23 @@ pub fn build(
     // that is not `dynamic` raises a permission error, so offering the route would be a promise
     // Charon cannot keep.
     if dynamic {
-        // PUT takes every column — the key from the path, the rest from the body.
+        // PUT takes every column — the key from the path, the rest from the body — and leaves
+        // exactly one row with that key.
         operations.push(
-            derive("put", item_route(Verb::Put), GoalShape::Assert, &all_names)
+            derive("put", item_route(Verb::Put), GoalShape::Put, &all_names)
                 .with_determinism(Determinism::Det),
         );
-        // DELETE takes only the key; the other columns stay free so that `retract` matches the
-        // row whatever it holds, and they come back as the row that was removed.
+        // DELETE takes only the key and answers every row it removed, as an array: a key need
+        // not be unique, and the answer should say what actually happened. An empty array is a
+        // member that was not there.
         operations.push(
             derive(
                 "delete",
                 item_route(Verb::Delete),
-                GoalShape::Retract,
+                GoalShape::Delete,
                 &key_names,
             )
-            .with_determinism(Determinism::Semidet),
+            .with_determinism(Determinism::Nondet),
         );
     }
 

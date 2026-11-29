@@ -64,6 +64,14 @@ pub struct Source {
     /// rules, so this costs memory. Defaults to the number of cores, capped at four.
     #[arg(long, value_name = "N")]
     pub interpreters: Option<usize>,
+
+    /// Seconds one call may run before it is answered as interrupted. `0` removes the deadline.
+    ///
+    /// A goal that overruns cannot be stopped, so its thread is abandoned and the knowledge base
+    /// is reloaded into fresh machines — without `--persist`, that forgets facts asserted at
+    /// runtime. After four abandoned queries the server exits.
+    #[arg(long, default_value_t = crate::service::DEFAULT_TIMEOUT.as_secs(), value_name = "SECS")]
+    pub timeout: u64,
 }
 
 /// Where to listen — shared by the two serving subcommands.
@@ -119,6 +127,7 @@ impl Source {
             persist: self.persist,
             max_solutions: (self.max_solutions > 0).then_some(self.max_solutions),
             interpreters: self.interpreters.unwrap_or(default.interpreters),
+            timeout: (self.timeout > 0).then(|| std::time::Duration::from_secs(self.timeout)),
         }
     }
 }
@@ -262,6 +271,14 @@ fn report(service: &Service) {
             "read-only: members cannot be added or removed; pass --persist to allow it",
         );
     }
+    for (collection, key) in service.shared_keys() {
+        tracing::warn!(
+            %collection,
+            %key,
+            "several rows share this key: GET answers the first, PUT replaces them all with one \
+             row, DELETE removes them all",
+        );
+    }
     tracing::info!(
         operations = catalog.available().count(),
         withheld = catalog.withheld().count(),
@@ -276,12 +293,17 @@ fn report(service: &Service) {
 ///
 /// Built here rather than with `#[tokio::main]` so that the non-serving subcommands never start
 /// a runtime at all.
+///
+/// Dropping a runtime waits for every blocking thread, and a query abandoned at its deadline
+/// never ends — so the runtime is shut down without waiting, and the process can always exit.
 fn block_on<E>(future: impl Future<Output = Result<(), E>>) -> Result<(), E> {
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("failed to start the async runtime")
-        .block_on(future)
+        .expect("failed to start the async runtime");
+    let result = runtime.block_on(future);
+    runtime.shutdown_background();
+    result
 }
 
 #[cfg(test)]

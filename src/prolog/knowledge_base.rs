@@ -1,12 +1,12 @@
 //! A `.pl` file: its text, what that text documents, and how runtime changes get written back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::persistence::{self, DynamicPredicate};
-use super::{Interpreter, ModuleDoc, Predicate};
+use super::{Interpreter, ModuleDoc, Predicate, Type};
 
 /// A knowledge base's source text, together with the path it came from.
 #[derive(Debug, Clone)]
@@ -77,8 +77,25 @@ impl KnowledgeBase {
 
     /// Every predicate the source declares `dynamic`, i.e. every predicate [`Self::persist`] can
     /// write back.
+    ///
+    /// Each learns its `string` argument positions from its PlDoc line, if it has one.
     pub fn dynamic_predicates(&self) -> Vec<DynamicPredicate> {
-        persistence::parse_dynamic_directives(&self.source)
+        let documented = self.predicates();
+        let mut predicates = persistence::parse_dynamic_directives(&self.source);
+        for predicate in &mut predicates {
+            if let Some(signature) = documented.iter().find(|documented| {
+                documented.name == predicate.name && documented.arguments.len() == predicate.arity
+            }) {
+                predicate.strings = signature
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, argument)| argument.param_type == Type::Text)
+                    .map(|(index, _)| index)
+                    .collect();
+            }
+        }
+        predicates
     }
 
     /// Checks now that persisting later will be able to write, so `--persist` against a
@@ -110,10 +127,14 @@ impl KnowledgeBase {
         Ok(changed)
     }
 
-    /// Brings the in-memory source text into line with `predicate`'s live facts: facts that are
-    /// now true but have no matching source line are appended after the predicate's last
-    /// existing fact line (or at end of file), and lines whose fact is no longer true are
-    /// removed. Returns whether anything changed.
+    /// Brings the in-memory source text into line with `predicate`'s live facts. Returns whether
+    /// anything changed.
+    ///
+    /// Lines whose fact is no longer true and facts that are now true but have no line are
+    /// paired in order: each new fact takes the place of a removed line, so editing a fact keeps
+    /// it where the author put it — under its comment, and in the order that may carry meaning.
+    /// New facts left over are appended after the predicate's last fact line (or at end of
+    /// file); removed lines left over are deleted.
     ///
     /// Only lines [`persistence::is_fact_line`] recognises are touched. A line that is a fact of
     /// this predicate but cannot be read back as a term is *kept*: an unparseable line is a
@@ -131,7 +152,7 @@ impl KnowledgeBase {
         let mut kept: HashSet<usize> = HashSet::new();
         for &index in &fact_lines {
             let term = lines[index].trim().trim_end_matches('.');
-            let Some(canonical) = persistence::canonicalize(interpreter, term) else {
+            let Some(canonical) = persistence::canonicalize(interpreter, predicate, term) else {
                 kept.insert(index);
                 continue;
             };
@@ -145,6 +166,17 @@ impl KnowledgeBase {
             return false;
         }
 
+        let removed: Vec<usize> = fact_lines
+            .iter()
+            .copied()
+            .filter(|index| !kept.contains(index))
+            .collect();
+        let in_place = removed.len().min(unmatched.len());
+        let replacements: HashMap<usize, String> = removed
+            .into_iter()
+            .zip(unmatched.drain(..in_place))
+            .collect();
+
         // Appended after the predicate's last fact line even when that line is itself being
         // removed: skipping the insertion along with the removal would lose the asserted fact of
         // a retract-then-assert performed in one request.
@@ -154,6 +186,8 @@ impl KnowledgeBase {
         for (index, line) in lines.iter().enumerate() {
             if !fact_lines.contains(&index) || kept.contains(&index) {
                 rewritten.push((*line).to_string());
+            } else if let Some(fact) = replacements.get(&index) {
+                rewritten.push(format!("{fact}."));
             }
             if insert_after == Some(index) {
                 rewritten.extend(unmatched.iter().map(|fact| format!("{fact}.")));
@@ -163,7 +197,6 @@ impl KnowledgeBase {
         if !appended {
             rewritten.extend(unmatched.iter().map(|fact| format!("{fact}.")));
         }
-
         self.source = rewritten.join("\n");
         if !self.source.ends_with('\n') {
             self.source.push('\n');

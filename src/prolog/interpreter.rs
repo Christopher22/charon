@@ -110,6 +110,32 @@ impl fmt::Display for PrologError {
 
 impl std::error::Error for PrologError {}
 
+/// The predicates a collection's write routes call, consulted after every knowledge base.
+///
+/// - `'$charon_put'(Pattern, Row)`: every fact matching `Pattern` is removed and `Row` asserted
+///   at the end, unless `Row` is already the one fact matching — then nothing changes, so a
+///   repeated `PUT` neither rewrites the file nor moves the row.
+/// - `'$charon_delete'(Pattern, Removed)`: every fact matching `Pattern` is removed; `Removed`
+///   lists them, in order.
+/// - `'$charon_member'/2`: `member/2`, without depending on what the knowledge base imported.
+///
+/// Facts only: `clause(Pattern, true)` and `retract(Pattern)` match no rule. Named with `$` so
+/// that no knowledge base defines them by accident.
+const PRELUDE: &str = r#"
+'$charon_put'(Pattern, Row) :-
+    findall(Pattern, clause(Pattern, true), Rows),
+    (   Rows == [Row] -> true
+    ;   ( retract(Pattern), fail ; true ),
+        assertz(Row)
+    ).
+
+'$charon_delete'(Pattern, Removed) :-
+    findall(Pattern, retract(Pattern), Removed).
+
+'$charon_member'(X, [X|_]).
+'$charon_member'(X, [_|Xs]) :- '$charon_member'(X, Xs).
+"#;
+
 /// A fact consulted after the knowledge base, whose presence proves the consult reached the end
 /// of the file. Named so that no plausible knowledge base defines it by accident.
 const SENTINEL: &str = "'$charon_consult_reached_the_end'";
@@ -156,7 +182,7 @@ impl Interpreter {
     pub fn pool(prolog_code: &str, count: usize) -> Self {
         // The sentinel is consulted last, so its presence afterwards means the consult ran to
         // the end. See [`Interpreter::consult_succeeded`] for why that is worth knowing.
-        let source = format!("{prolog_code}\n{SENTINEL}.\n");
+        let source = format!("{prolog_code}\n{PRELUDE}\n{SENTINEL}.\n");
         let machines = (0..count.max(1))
             .map(|_| {
                 let mut machine = MachineBuilder::default()
@@ -207,16 +233,15 @@ impl Interpreter {
     /// early, so a caller can tell a complete answer from a partial one.
     ///
     /// The cap is enforced *here*, by abandoning scryer's answer stream, rather than by wrapping
-    /// the goal in a Prolog-level limit. Two reasons: this scryer revision defines no
-    /// `call_with_inference_limit/3`, `call_nth/2` or `limit/2` at all, and even where such a
-    /// predicate exists it lives in a library the knowledge base would have to have imported
-    /// itself. Abandoning the stream leaves the machine perfectly usable.
+    /// the goal in a Prolog-level limit. Two reasons: the scryer revision this was written
+    /// against defined no `call_with_inference_limit/3`, `call_nth/2` or `limit/2` at all, and
+    /// even where such a predicate exists it lives in a library the knowledge base would have to
+    /// have imported itself. Abandoning the stream leaves the machine perfectly usable.
     ///
-    /// This does not bound a goal that never yields a solution at all. Control only returns here
-    /// between solutions, so `loop :- loop.` runs until the process ends. scryer
-    /// offers no way to interrupt a running goal, so there is no honest way to cap that from
-    /// outside; the cap answers the runaway that actually happens, which is a generator with no
-    /// termination condition.
+    /// This does not bound a goal that never yields a solution at all: control only returns here
+    /// between solutions, and scryer offers no way to interrupt a running goal. That is bounded
+    /// one level up, by the deadline in [`crate::service::Service::call`], which abandons the
+    /// thread and replaces the machine.
     pub fn query_bounded(
         &self,
         goal: &str,
@@ -313,35 +338,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_consult_is_visible_only_through_the_probe() {
-        // `broken/2` cannot be compiled, which aborts the whole consult — `healthy/1` above it
-        // is left undefined even though nothing is wrong with it. Loading still "succeeds".
-        let interpreter = Interpreter::load("healthy(1).\nbroken(_, X) :- X is foo + 1.\n");
-        assert_eq!(
-            interpreter.missing_predicates([("healthy", 1)]),
-            vec!["healthy/1".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_consult_that_aborted_is_caught_even_where_the_probe_is_blind() {
-        // The blind spot: the bad clause belongs to `colour/1`, which already has a good clause,
-        // so `current_predicate(colour/1)` answers true and every per-predicate probe passes —
-        // while everything after the bad clause is undefined. Editing a served file and
-        // reloading it is one way to produce this.
-        const BROKEN: &str = "colour(red).\ncolour(X) :- X is bogus + 1.\n";
-
-        // One query per machine: a machine left in this state by an aborted consult can panic
-        // inside scryer on the *second* query, which is why the sentinel is asked first of all.
-        assert!(
-            Interpreter::load(BROKEN).defines("colour", 1),
-            "the per-predicate probe cannot see this"
-        );
-        assert!(
-            !Interpreter::load(BROKEN).consult_succeeded(),
-            "but the sentinel can: the consult never reached the end of the file"
-        );
-
+    fn a_consult_that_aborted_is_caught_by_the_sentinel() {
+        // Two ways a consult aborts: a bad clause for a predicate of its own, which leaves
+        // `healthy/1` above it undefined too, and a bad clause for a predicate that also has a
+        // good one. The sentinel sees both, and the machine keeps answering afterwards.
+        for broken in [
+            "healthy(1).\nbroken(_, X) :- X is foo + 1.\n",
+            "colour(red).\ncolour(X) :- X is bogus + 1.\n",
+        ] {
+            let interpreter = Interpreter::load(broken);
+            assert!(!interpreter.consult_succeeded(), "{broken}");
+            assert!(!interpreter.consult_succeeded(), "asked twice: {broken}");
+        }
         assert!(Interpreter::load("colour(red).\n").consult_succeeded());
     }
 

@@ -140,4 +140,3 @@ fn json(status: StatusCode, body: &Value, session: Option<String>) -> Response {
     }
     response
 }
-

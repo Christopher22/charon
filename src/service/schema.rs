@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::operation::Operation;
+use super::operation::{Operation, Param};
 use crate::prolog::Type;
 
 /// The JSON Schema of an operation's arguments: an object with every input required.
@@ -24,15 +24,27 @@ pub fn inputs_of(operation: &Operation) -> Value {
 /// Zero outputs is just whether the query held; exactly one output is that value directly,
 /// unwrapped; two or more is an object keyed by argument name.
 pub fn solution_of(operation: &Operation) -> Value {
-    let outputs: Vec<_> = operation.outputs().collect();
-    match outputs.as_slice() {
-        [] => json!({ "type": "boolean" }),
-        [only] => only.schema.clone(),
-        outputs => object(
-            outputs
+    shaped(&operation.outputs().collect::<Vec<_>>()).unwrap_or(json!({ "type": "boolean" }))
+}
+
+/// The JSON Schema of a member's representation as a request body, or `None` when a write takes
+/// no body. The same shape as [`solution_of`] gives the member's `GET`, which is the point: a
+/// client can send back what it was given.
+pub fn representation_of(operation: &Operation) -> Option<Value> {
+    shaped(&operation.body_inputs().collect::<Vec<_>>())
+}
+
+/// The values `params` carry, shaped as a solution is: one unwrapped, several an object keyed by
+/// name, none `None`.
+fn shaped(params: &[&Param]) -> Option<Value> {
+    match params {
+        [] => None,
+        [only] => Some(only.schema.clone()),
+        params => Some(object(
+            params
                 .iter()
                 .map(|param| (param.name.clone(), param.schema.clone())),
-        ),
+        )),
     }
 }
 

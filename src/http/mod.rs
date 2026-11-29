@@ -12,7 +12,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing,
 };
@@ -50,8 +50,8 @@ pub fn routes(service: Arc<Service>) -> Router {
                 .patch(call),
         )
         // One member of a collection. A wildcard because a key may have several columns
-        // (`/pairs/{Left}/{Right}`); a key value containing a `/` cannot be addressed, which is
-        // the ordinary limitation of putting an identifier in a path.
+        // (`/pairs/{Left}/{Right}`). The handler reads the key from the undecoded path, so that a
+        // column containing `/` is addressable as `%2F`.
         .route(
             "/{collection}/{*key}",
             routing::get(member).put(member).delete(member),
@@ -211,7 +211,8 @@ async fn call(
 /// One member of a collection, addressed by its key.
 async fn member(
     State(Api { service, .. }): State<Api>,
-    Path((name, key)): Path<(String, String)>,
+    Path((name, _)): Path<(String, String)>,
+    uri: Uri,
     method: Method,
     Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
@@ -274,9 +275,16 @@ async fn member(
         }
     };
 
+    // The key as sent, not as the router decoded it: `Path` has already turned `%2F` into a
+    // separator. The route guarantees the path is `/{collection}/{key}`.
+    let key = uri
+        .path()
+        .trim_start_matches('/')
+        .split_once('/')
+        .map_or("", |(_, key)| key);
     // A path segment is text, exactly like a query-string value, and both are read by the same
     // code — as is an MCP collection URI, so the three cannot disagree about what `null` is.
-    let key_arguments = match collection.key_arguments(&key) {
+    let key_arguments = match collection.key_arguments(key) {
         Ok(arguments) => arguments,
         // The key names a different number of columns than this collection has, so it does not
         // address a member at all.
@@ -292,9 +300,16 @@ async fn member(
                 .with("argument", json!(argument))
                 .into_response();
         }
+        Err(KeyError::Encoding(message)) => {
+            return Problem::new(Kind::MalformedRequest, message).into_response();
+        }
     };
 
-    let mut arguments = match arguments_for(operation, &query, &headers, &body) {
+    // A member is addressed by its path alone, and written with its representation alone.
+    if let Some(problem) = refuse_query(&query) {
+        return problem.into_response();
+    }
+    let mut arguments = match member_arguments(operation, &headers, &body) {
         Ok(arguments) => arguments,
         Err(problem) => return problem.into_response(),
     };
@@ -315,8 +330,8 @@ async fn member(
         .call(Arc::clone(&catalog), operation_name, arguments)
         .await
     {
-        // Every member route is `semidet` or `det`, so "no solution" means "no such member" —
-        // which over HTTP is a 404 rather than a 200 carrying `null`.
+        // "No solution" means "no such member" — which over HTTP is a 404 rather than a 200
+        // carrying `null`, `false` or `[]`.
         Ok(outcome) if is_absent(&outcome.value) => {
             Problem::new(Kind::NoSuchPath, format!("/{name} has no member {key}")).into_response()
         }
@@ -332,10 +347,15 @@ async fn member(
 /// Whether a member route's answer means "there is no such member".
 ///
 /// A `semidet` operation with outputs answers `null` when it failed, and one without outputs
-/// answers `false`. Neither can be confused with a found member: an atom column comes back as
-/// the string `"false"`, never as the boolean.
+/// answers `false`; `DELETE` answers the rows it removed, so none is `[]`. None of them can be
+/// confused with a found member: an atom column comes back as the string `"false"`, never as
+/// the boolean, and a removed row is an element of the array.
 fn is_absent(value: &Value) -> bool {
-    matches!(value, Value::Null | Value::Bool(false))
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::Array(rows) => rows.is_empty(),
+        _ => false,
+    }
 }
 
 /// Collects an operation's arguments from wherever this request put them.
@@ -376,10 +396,60 @@ fn arguments_for(
     Ok(arguments)
 }
 
+/// A member route reads nothing from the query string; naming what was sent beats ignoring it.
+fn refuse_query(query: &[(String, String)]) -> Option<Problem> {
+    let names: Vec<&String> = query.iter().map(|(name, _)| name).collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(
+        Problem::new(
+            Kind::ArgumentUnexpected,
+            "a collection member takes no query-string arguments: its key is the path, and a PUT \
+             body is the member as GET answers it",
+        )
+        .with("arguments", json!(names)),
+    )
+}
+
+/// The arguments a member request carries besides its key: a `PUT` body is the member's
+/// representation, and no other member request has a body.
+fn member_arguments(
+    operation: &Operation,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Map<String, Value>, Problem> {
+    let body = json_value(headers, body)?;
+    if !operation.takes_a_representation() {
+        return match body {
+            None => Ok(Map::new()),
+            Some(_) => Err(Problem::new(
+                Kind::MalformedRequest,
+                "this member request takes no body",
+            )),
+        };
+    }
+    operation
+        .arguments_from_representation(body)
+        .map_err(|message| Problem::new(Kind::MalformedRequest, message))
+}
+
 /// Reads the request body as a JSON object of arguments. An empty body is simply no arguments.
 fn json_body(headers: &HeaderMap, body: &Bytes) -> Result<Map<String, Value>, Problem> {
+    match json_value(headers, body)? {
+        None => Ok(Map::new()),
+        Some(Value::Object(object)) => Ok(object),
+        Some(_) => Err(Problem::new(
+            Kind::MalformedRequest,
+            "the request body must be a JSON object of arguments",
+        )),
+    }
+}
+
+/// Reads the request body as JSON, if there is one.
+fn json_value(headers: &HeaderMap, body: &Bytes) -> Result<Option<Value>, Problem> {
     if body.is_empty() {
-        return Ok(Map::new());
+        return Ok(None);
     }
 
     let content_type = headers
@@ -398,11 +468,7 @@ fn json_body(headers: &HeaderMap, body: &Bytes) -> Result<Map<String, Value>, Pr
     }
 
     match serde_json::from_slice::<Value>(body) {
-        Ok(Value::Object(object)) => Ok(object),
-        Ok(_) => Err(Problem::new(
-            Kind::MalformedRequest,
-            "the request body must be a JSON object of arguments",
-        )),
+        Ok(value) => Ok(Some(value)),
         Err(cause) => Err(Problem::new(
             Kind::MalformedRequest,
             format!("the request body is not valid JSON: {cause}"),

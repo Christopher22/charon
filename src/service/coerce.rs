@@ -4,6 +4,7 @@
 //! it: a query-string value and a URL path segment are text, and so is the key inside an MCP
 //! collection resource URI (`charon://collection/books/dune`). One copy means `?Title=null` and
 //! `charon://collection/books/null` cannot disagree about whether that is an atom or a JSON null.
+//! It is also where a member key is split into its columns, for the same reason.
 
 use serde_json::Value;
 
@@ -43,10 +44,35 @@ pub fn value_from_text(declared: &Type, raw: &str) -> Result<Value, String> {
     })
 }
 
+/// Splits a member key, as it appears undecoded in a URL path or a `charon://` URI, into the
+/// text of each column.
+///
+/// Split first, decode after: `2026%2F27` is one column holding `2026/27`, while `2026/27` is
+/// two. Decoding before splitting — which is what a router does to a path it hands over — makes
+/// the two indistinguishable, so a key containing `/` could never be addressed.
+pub fn key_segments(raw: &str) -> Result<Vec<String>, String> {
+    raw.split('/')
+        .map(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8()
+                .map(|text| text.into_owned())
+                .map_err(|_| format!("`{segment}` is not percent-encoded UTF-8"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_key_is_split_before_it_is_decoded() {
+        assert_eq!(key_segments("2026%2F27").unwrap(), vec!["2026/27"]);
+        assert_eq!(key_segments("2026/27").unwrap(), vec!["2026", "27"]);
+        assert_eq!(key_segments("a%20b/%C3%A4").unwrap(), vec!["a b", "ä"]);
+        assert!(key_segments("%FF").is_err());
+    }
 
     fn list_of(element: Type) -> Type {
         Type::List(Box::new(element))

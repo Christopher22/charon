@@ -724,3 +724,484 @@ async fn a_bool_output_bound_to_something_else_is_left_alone() {
     let answer: Value = server.get("/undecided").await.json();
     assert_eq!(answer, json!("maybe"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// The Charon 0.5.0 bug report: one test per case, in its numbering.
+// ---------------------------------------------------------------------------------------------
+
+mod report {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use axum_test::TestServer;
+    use charon::service::{Config, Service};
+    use serde_json::{Value, json};
+
+    use super::common::{Persisting, Scratch};
+
+    const ITEMS: &str = ":- dynamic(item/1).\n\n\
+        %! item(-Name:string) is multi.\n%\n%   @collection item key(Name)\n\
+        item(\"a\").\nitem(\"b\").\nitem(\"c\").\n";
+
+    const HOLDS: &str = ":- dynamic(holds/4).\n\n\
+        %! holds(-Name:atom, -Role:atom, -Since:int, -Share:float) is multi.\n%\n\
+        %   @collection holds key(Name)\n\
+        holds(ann, lead, 2022, 1.0).\nholds(bob, member, 2023, 0.5).\nholds(cy, lead, 2025, 0.65).\n\n\
+        %! holder(+Role:atom, +Since:int, -Name:atom) is nondet.\n\
+        holder(Role, Since, Name) :- holds(Name, Role, Since, _).\n\n\
+        %! with_share(+Share:float, -Name:atom) is nondet.\n\
+        with_share(Share, Name) :- holds(Name, _, _, Share).\n";
+
+    fn journal(facts: &str) -> String {
+        format!(
+            ":- dynamic(journal/2).\n\n\
+             %! journal(-Journal:string, -ISSN:string) is multi.\n%\n\
+             %   @collection journal key(Journal)\n{facts}"
+        )
+    }
+
+    /// Runs `scenario` on a thread and a runtime of its own, failing the test if it has not
+    /// finished within `limit`. A `#[tokio::test]` cannot do this: dropping its runtime waits for
+    /// every blocking thread, so a query that never ends would hang the whole test binary. Here
+    /// the runtime is shut down without waiting, and a thread left spinning dies with the process.
+    fn within<F, Fut>(limit: Duration, scenario: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(scenario())
+            }));
+            let _ = done.send(outcome);
+            runtime.shutdown_background();
+        });
+        match finished.recv_timeout(limit) {
+            Ok(Ok(())) => {}
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => panic!("the scenario did not finish within {limit:?}: a request hung"),
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    // 1 — a lookup after a retraction must answer, not loop.
+
+    #[test]
+    fn a_member_deleted_from_the_end_is_gone_rather_than_hanging_the_server() {
+        within(LIMIT, || async {
+            let persisting = Persisting::source("report_1_strings", ITEMS);
+            let server = persisting.http();
+
+            let deleted = server.delete("/item/c").await;
+            deleted.assert_status_ok();
+            deleted.assert_json(&json!([true]));
+            server.get("/item/c").await.assert_status_not_found();
+            server.get("/item").await.assert_json(&json!(["a", "b"]));
+        });
+    }
+
+    #[test]
+    fn a_member_added_then_deleted_is_gone_rather_than_hanging_the_server() {
+        within(LIMIT, || async {
+            let persisting = Persisting::source("report_1_added", ITEMS);
+            let server = persisting.http();
+
+            server.put("/item/zz").await.assert_status_ok();
+            server.delete("/item/zz").await.assert_status_ok();
+            server.get("/item/zz").await.assert_status_not_found();
+            server.put("/item/zz").await.assert_status_ok();
+            server.get("/item/zz").await.assert_json(&json!(true));
+        });
+    }
+
+    #[test]
+    fn a_rule_calling_a_collection_with_bound_arguments_answers_after_a_delete() {
+        within(LIMIT, || async {
+            let persisting = Persisting::source("report_1_rules", HOLDS);
+            let server = persisting.http();
+
+            let deleted = server.delete("/holds/cy").await;
+            deleted.assert_status_ok();
+            deleted.assert_json(&json!([{ "Role": "lead", "Since": 2025, "Share": 0.65 }]));
+            server.get("/holds/cy").await.assert_status_not_found();
+            server
+                .get("/holder?Role=lead&Since=2025")
+                .await
+                .assert_json(&json!([]));
+            server
+                .get("/with_share?Share=0.65")
+                .await
+                .assert_json(&json!([]));
+            server
+                .get("/holder?Role=lead&Since=2022")
+                .await
+                .assert_json(&json!(["ann"]));
+        });
+    }
+
+    #[test]
+    fn a_query_that_never_ends_is_interrupted_and_the_server_keeps_answering() {
+        within(LIMIT, || async {
+            let scratch = Scratch::new(
+                "report_1_timeout",
+                "%! spin is det.\nspin :- spin.\n\n%! ready is det.\nready.\n",
+            );
+            let service = Arc::new(
+                Service::open(
+                    &scratch.0,
+                    Config {
+                        timeout: Some(Duration::from_secs(1)),
+                        ..Config::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let server = TestServer::new(charon::http::routes(Arc::clone(&service)));
+
+            let stuck = server.get("/spin").await;
+            stuck.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(stuck.json::<Value>()["type"], "urn:charon:interrupted");
+
+            // The machine the goal still holds has been replaced, so this does not queue behind it.
+            server.get("/ready").await.assert_json(&json!(true));
+        });
+    }
+
+    // 2 — PUT replaces the member. The live row moves to the end (`assertz`); the file keeps it
+    // on its own line.
+
+    #[test]
+    fn a_put_with_new_values_replaces_the_member() {
+        let persisting = Persisting::source(
+            "report_2",
+            &journal("journal(\"Sensors\", \"1424-8220\").\njournal(\"Other\", \"1\").\n"),
+        );
+        within(LIMIT, {
+            let service = Arc::clone(&persisting.service);
+            move || async move {
+                let server = TestServer::new(charon::http::routes(service));
+                server
+                    .put("/journal/Sensors")
+                    .json(&json!("0000-0000"))
+                    .await
+                    .assert_status_ok();
+                server
+                    .get("/journal/Sensors")
+                    .await
+                    .assert_json(&json!("0000-0000"));
+                server.get("/journal").await.assert_json(&json!([
+                    { "Journal": "Other", "ISSN": "1" },
+                    { "Journal": "Sensors", "ISSN": "0000-0000" },
+                ]));
+            }
+        });
+
+        let file = persisting.scratch.read();
+        assert!(!file.contains("1424-8220"), "{file}");
+        let sensors = file
+            .find("journal(\"Sensors\",\"0000-0000\").")
+            .expect(&file);
+        let other = file.find("journal(\"Other\", \"1\").").expect(&file);
+        assert!(sensors < other, "the edited fact moved:\n{file}");
+    }
+
+    #[test]
+    fn a_put_collapses_rows_sharing_a_key_into_one() {
+        let persisting = Persisting::source(
+            "report_2_duplicates",
+            &journal(
+                "journal(\"Sensors\", \"a\").\njournal(\"Other\", \"1\").\njournal(\"Sensors\", \"b\").\n",
+            ),
+        );
+        within(LIMIT, {
+            let service = Arc::clone(&persisting.service);
+            move || async move {
+                let server = TestServer::new(charon::http::routes(service));
+                server
+                    .put("/journal/Sensors")
+                    .json(&json!("c"))
+                    .await
+                    .assert_status_ok();
+                server.get("/journal").await.assert_json(&json!([
+                    { "Journal": "Other", "ISSN": "1" },
+                    { "Journal": "Sensors", "ISSN": "c" },
+                ]));
+            }
+        });
+        assert_eq!(
+            persisting
+                .scratch
+                .read()
+                .matches("journal(\"Sensors\"")
+                .count(),
+            1,
+            "{}",
+            persisting.scratch.read()
+        );
+    }
+
+    #[test]
+    fn a_repeated_identical_put_changes_nothing() {
+        let persisting = Persisting::source(
+            "report_2_idempotent",
+            &journal("journal(\"Sensors\", \"x\").\n"),
+        );
+        let before = persisting.scratch.read();
+        within(LIMIT, {
+            let service = Arc::clone(&persisting.service);
+            move || async move {
+                let server = TestServer::new(charon::http::routes(service));
+                for _ in 0..2 {
+                    server
+                        .put("/journal/Sensors")
+                        .json(&json!("x"))
+                        .await
+                        .assert_status_ok();
+                }
+            }
+        });
+        assert_eq!(persisting.scratch.read(), before);
+    }
+
+    // 3 — a key containing `/` is addressable, percent-encoded.
+
+    #[test]
+    fn a_key_containing_a_slash_is_addressed_percent_encoded() {
+        within(LIMIT, || async {
+            let persisting =
+                Persisting::source("report_3", &journal("journal(\"2026/27\", \"x\").\n"));
+            let server = persisting.http();
+
+            server
+                .get("/journal/2026%2F27")
+                .await
+                .assert_json(&json!("x"));
+            server
+                .put("/journal/2026%2F27")
+                .json(&json!("y"))
+                .await
+                .assert_status_ok();
+            server
+                .get("/journal/2026%2F27")
+                .await
+                .assert_json(&json!("y"));
+
+            // MCP reads the same key the same way.
+            let mcp = charon::mcp::Server::new(Arc::clone(&persisting.service));
+            let read = charon::mcp::handle(
+                &mcp,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": { "uri": "charon://collection/journal/2026%2F27" },
+                }),
+            )
+            .await
+            .unwrap();
+            let text = read["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{read}"));
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), json!("y"));
+
+            server
+                .delete("/journal/2026%2F27")
+                .await
+                .assert_json(&json!(["y"]));
+            // Unencoded, the slash separates columns, and this collection has one.
+            server
+                .get("/journal/2026/27")
+                .await
+                .assert_status_not_found();
+        });
+    }
+
+    // 4 — the empty string stays a string, in answers and in the file.
+
+    #[test]
+    fn the_empty_string_is_answered_and_persisted_as_a_string() {
+        let persisting = Persisting::source("report_4", &journal("journal(\"Empty\", \"\").\n"));
+        within(LIMIT, {
+            let service = Arc::clone(&persisting.service);
+            move || async move {
+                let server = TestServer::new(charon::http::routes(service));
+                server.get("/journal/Empty").await.assert_json(&json!(""));
+                server
+                    .put("/journal/New")
+                    .json(&json!(""))
+                    .await
+                    .assert_status_ok();
+                server.get("/journal").await.assert_json(&json!([
+                    { "Journal": "Empty", "ISSN": "" },
+                    { "Journal": "New", "ISSN": "" },
+                ]));
+            }
+        });
+
+        let file = persisting.scratch.read();
+        assert!(file.contains("journal(\"New\",\"\")."), "{file}");
+        assert!(file.contains("journal(\"Empty\", \"\")."), "{file}");
+        assert!(!file.contains("[]"), "{file}");
+    }
+
+    // 5 — a member is written with what GET gives, and DELETE says what it removed.
+
+    #[test]
+    fn a_member_put_takes_exactly_what_get_answers() {
+        within(LIMIT, || async {
+            let persisting =
+                Persisting::source("report_5_body", &journal("journal(\"Sensors\", \"x\").\n"));
+            let server = persisting.http();
+
+            let given: Value = server.get("/journal/Sensors").await.json();
+            server
+                .put("/journal/Sensors")
+                .json(&given)
+                .await
+                .assert_status_ok();
+
+            // An object is a value like any other: with one value column it is that value, and an
+            // object is not a string.
+            server
+                .put("/journal/Sensors")
+                .json(&json!({ "ISSN": "y" }))
+                .await
+                .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+            // A member is addressed by its path alone.
+            server
+                .put("/journal/Sensors?ISSN=y")
+                .await
+                .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        });
+    }
+
+    #[test]
+    fn delete_answers_every_row_it_removed() {
+        within(LIMIT, || async {
+            let persisting = Persisting::source(
+                "report_5_delete",
+                &journal("journal(\"Sensors\", \"a\").\njournal(\"Sensors\", \"b\").\n"),
+            );
+            let server = persisting.http();
+
+            server
+                .delete("/journal/Sensors")
+                .await
+                .assert_json(&json!(["a", "b"]));
+            server
+                .get("/journal/Sensors")
+                .await
+                .assert_status_not_found();
+            server
+                .delete("/journal/Sensors")
+                .await
+                .assert_status_not_found();
+        });
+    }
+
+    // The generated routes against a reference model, the way the reporter checked their
+    // workaround: random puts, deletes and lookups, every answer compared.
+
+    #[test]
+    fn collection_routes_agree_with_a_reference_model() {
+        let persisting = Persisting::source(
+            "report_model",
+            &journal("journal(\"a\", \"1\").\njournal(\"b\", \"\").\njournal(\"c\", \"3\").\n"),
+        );
+        let service = Arc::clone(&persisting.service);
+        within(Duration::from_secs(300), move || async move {
+            let server = TestServer::new(charon::http::routes(Arc::clone(&service)));
+            let keys = ["a", "b", "c", "d", "x/y", ""];
+            let values = ["1", "2", "", "v w", "ä"];
+            let mut model: Vec<(String, String)> = vec![
+                ("a".into(), "1".into()),
+                ("b".into(), "".into()),
+                ("c".into(), "3".into()),
+            ];
+            // A fixed linear congruential generator: reproducible without a dependency.
+            let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut next = |bound: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 33) as usize % bound
+            };
+
+            for step in 0..300 {
+                let key = keys[next(keys.len())];
+                if key.is_empty() {
+                    continue; // an empty key is not a path segment
+                }
+                let path = format!("/journal/{}", key.replace('/', "%2F"));
+                match next(4) {
+                    0 => {
+                        let value = values[next(values.len())];
+                        server
+                            .put(&path)
+                            .json(&json!(value))
+                            .await
+                            .assert_status_ok();
+                        // An identical row stays put; anything else goes to the end.
+                        let row = (key.to_string(), value.to_string());
+                        if model.iter().filter(|(k, _)| k == key).ne([&row]) {
+                            model.retain(|(k, _)| k != key);
+                            model.push(row);
+                        }
+                    }
+                    1 => {
+                        let removed: Vec<String> = model
+                            .iter()
+                            .filter(|(k, _)| k == key)
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        model.retain(|(k, _)| k != key);
+                        let response = server.delete(&path).await;
+                        match removed.is_empty() {
+                            true => {
+                                response.assert_status_not_found();
+                            }
+                            false => {
+                                response.assert_json(&json!(removed));
+                            }
+                        }
+                    }
+                    2 => {
+                        let response = server.get(&path).await;
+                        match model.iter().find(|(k, _)| k == key) {
+                            Some((_, value)) => {
+                                response.assert_json(&json!(value));
+                            }
+                            None => {
+                                response.assert_status_not_found();
+                            }
+                        }
+                    }
+                    _ => {
+                        let expected: Vec<Value> = model
+                            .iter()
+                            .map(|(k, v)| json!({ "Journal": k, "ISSN": v }))
+                            .collect();
+                        let listed: Value = server.get("/journal").await.json();
+                        assert_eq!(listed, json!(expected), "step {step}");
+                    }
+                }
+            }
+
+            // And the file holds the same table: a reload reads back exactly the model.
+            service.reload().expect("the persisted file should load");
+            let expected: Vec<Value> = model
+                .iter()
+                .map(|(k, v)| json!({ "Journal": k, "ISSN": v }))
+                .collect();
+            let reloaded = TestServer::new(charon::http::routes(service));
+            reloaded.get("/journal").await.assert_json(&json!(expected));
+        });
+    }
+}

@@ -59,10 +59,9 @@ pub fn catalog(
 /// without this a file with one malformed clause starts up looking healthy and then answers
 /// every request with an existence error.
 fn check_consult(interpreter: &Interpreter, predicates: &[Predicate]) -> Result<(), CatalogError> {
-    // Asked before any other question. A machine left in a bad state by an aborted consult can
-    // panic inside scryer on its *second* query, so the one conclusive question must be first —
-    // and must not be followed by the per-predicate probe, which is why this reports the failure
-    // without naming which predicates went missing.
+    // The conclusive question first: the per-predicate probe below has a blind spot for a bad
+    // clause belonging to a predicate that also has good ones, and undocumented predicates are
+    // not probed at all.
     if !interpreter.consult_succeeded() {
         return Err(CatalogError::ConsultFailed);
     }

@@ -193,10 +193,11 @@ async fn a_member_with_columns_is_written_from_the_body_and_returned_when_delete
     let writable = Persisting::fixture("api_test.pl", "coll_memo");
     let server = writable.http();
 
-    // The key comes from the path, the rest of the row from the body.
+    // The key comes from the path, the rest of the row from the body — which is the member as
+    // GET answers it, so with one value column, that value bare.
     server
         .put("/memos/greeting")
-        .json(&json!({ "Body": "Hi there" }))
+        .json(&json!("Hi there"))
         .await
         .assert_status_ok();
     // One value column, so it unwraps — a member is shaped by the same rule as every other
@@ -207,11 +208,12 @@ async fn a_member_with_columns_is_written_from_the_body_and_returned_when_delete
         .await
         .assert_json(&json!("Hi there"));
 
-    // DELETE leaves the value columns free, so `retract` matches whatever the row held — and
-    // hands it back, which is the only chance a caller gets to see what was removed.
+    // DELETE matches the row whatever its value columns hold, and hands back every row it
+    // removed — the only chance a caller gets to see what was removed. An array, because a key
+    // need not be unique; each element is shaped as GET shapes a member.
     let deleted = server.delete("/memos/welcome").await;
     deleted.assert_status_ok();
-    deleted.assert_json(&json!("Hello"));
+    deleted.assert_json(&json!(["Hello"]));
 
     server.get("/memos/welcome").await.assert_status_not_found();
     server

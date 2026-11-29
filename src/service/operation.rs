@@ -89,17 +89,20 @@ pub enum Direction {
 
 /// How a generated goal invokes its predicate.
 ///
-/// A collection's write routes are not plain calls, so keeping the three shapes here lets them
-/// share marshalling, escaping, the `catch/3` wrapper and answer shaping with everything else.
+/// A collection's routes are not plain calls, so keeping the shapes here lets them share
+/// marshalling, escaping, the `catch/3` wrapper and answer shaping with everything else. The
+/// write shapes call the prelude Charon consults after every knowledge base (see
+/// `prolog::interpreter::PRELUDE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalShape {
     /// `p(A, B)` — ask the predicate.
     Call,
-    /// `( p(A, B) -> true ; assertz(p(A, B)) )` — make it true, idempotently, as PUT promises.
-    Assert,
-    /// `retract(p(A, B))` — make it false, failing if it was not true, so that a DELETE of an
-    /// absent member can answer 404.
-    Retract,
+    /// `'$charon_put'(p(A, _), p(A, B))` — make the row with this key exactly this one, replacing
+    /// every row that has the key.
+    Put,
+    /// `( '$charon_delete'(p(A, B), Removed), '$charon_member'(p(A, B), Removed) )` — remove
+    /// every row with this key, answering once per removed row.
+    Delete,
 }
 
 /// Where an operation came from.
@@ -447,6 +450,50 @@ impl Operation {
         self.arguments.iter().filter(|param| !param.is_input())
     }
 
+    /// The inputs a request carries outside its path.
+    pub fn body_inputs(&self) -> impl Iterator<Item = &Param> {
+        self.inputs()
+            .filter(|param| !self.route.in_path.contains(&param.name))
+    }
+
+    /// Whether a request body is a member's representation — exactly what `GET` answers for it —
+    /// rather than an object of named arguments. True for a collection's `PUT`.
+    pub fn takes_a_representation(&self) -> bool {
+        self.goal.shape == GoalShape::Put
+    }
+
+    /// Reads a member's representation back into the arguments it carries: the inverse of
+    /// [`Operation::shape_answers`] for one solution, over [`Operation::body_inputs`].
+    ///
+    /// No column, no body; one column, the bare value; several, an object keyed by column. The
+    /// shape follows the declaration, never the value, so a single column that holds an object
+    /// is not mistaken for several columns. A missing body is left for the argument check to
+    /// report by name; `Err` is a body of the wrong shape.
+    pub fn arguments_from_representation(
+        &self,
+        body: Option<Value>,
+    ) -> Result<Map<String, Value>, String> {
+        let columns: Vec<&Param> = self.body_inputs().collect();
+        match (columns.as_slice(), body) {
+            (_, None) => Ok(Map::new()),
+            ([], Some(_)) => Err(
+                "this member has no columns besides its key, so a write takes \
+                                  no body"
+                    .to_string(),
+            ),
+            ([only], Some(value)) => Ok(Map::from_iter([(only.name.clone(), value)])),
+            (_, Some(Value::Object(object))) => Ok(object),
+            (columns, Some(_)) => Err(format!(
+                "the body must be an object of {}, as GET answers for a member",
+                columns
+                    .iter()
+                    .map(|param| format!("`{}`", param.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
     /// The input called `name`, if this operation has one.
     pub fn input(&self, name: &str) -> Option<&Param> {
         self.inputs().find(|param| param.name == name)
@@ -522,6 +569,12 @@ impl Operation {
         schema::response_of(self)
     }
 
+    /// The JSON Schema of the representation [`Operation::arguments_from_representation`]
+    /// reads, or `None` when the operation takes no body.
+    pub fn representation_schema(&self) -> Option<Value> {
+        schema::representation_of(self)
+    }
+
     /// Builds the Prolog goal for this operation, given its arguments as typed JSON.
     ///
     /// The goal is wrapped in `catch/3` so that an exception in the knowledge base comes back as
@@ -551,16 +604,34 @@ impl Operation {
 
         let predicate = quote_atom(&self.goal.predicate);
         let call = match terms.is_empty() {
-            true => predicate,
+            true => predicate.clone(),
             false => format!("{predicate}({})", terms.join(", ")),
         };
         let goal = match self.goal.shape {
             GoalShape::Call => call,
-            // Idempotent by construction: adding a member that is already there succeeds and
-            // changes nothing, which is what PUT promises and what stops `--persist` writing a
-            // duplicate fact on every retry.
-            GoalShape::Assert => format!("( {call} -> true ; assertz({call}) )"),
-            GoalShape::Retract => format!("retract({call})"),
+            GoalShape::Put => {
+                // The pattern names the key and leaves every other column open, so it matches
+                // the member whatever it holds now.
+                let pattern: Vec<&str> = self
+                    .arguments
+                    .iter()
+                    .zip(&terms)
+                    .map(
+                        |(param, term)| match self.route.in_path.contains(&param.name) {
+                            true => term.as_str(),
+                            false => "_",
+                        },
+                    )
+                    .collect();
+                format!("'$charon_put'({predicate}({}), {call})", pattern.join(", "))
+            }
+            GoalShape::Delete => {
+                let removed = format!("{}_Removed", self.goal.error_variable);
+                format!(
+                    "( '$charon_delete'({call}, {removed}), \
+                     '$charon_member'({call}, {removed}) )"
+                )
+            }
         };
         Ok(marshal::wrap_goal(&goal, &self.goal.error_variable))
     }

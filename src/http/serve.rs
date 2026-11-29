@@ -1,9 +1,11 @@
 //! Binding a socket and running a router until asked to stop.
 
 use std::fmt;
+use std::future::IntoFuture;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use tokio::net::TcpListener;
@@ -44,14 +46,71 @@ pub async fn serve_reloadable(
     }
     tracing::info!(address = %bound, "listening");
 
-    if let Some(service) = service {
-        tokio::spawn(reload_on_hangup(service));
+    if let Some(service) = &service {
+        tokio::spawn(reload_on_hangup(Arc::clone(service)));
     }
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_requested())
-        .await
-        .map_err(ServeError::Serve)
+    // The reason for stopping travels out of the shutdown future, which axum owns.
+    let (stopping, reason) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let _ = stopping.send(stop_reason(service).await);
+        })
+        .into_future();
+    let mut server = std::pin::pin!(server);
+
+    let mut reason = reason;
+    let reason = tokio::select! {
+        finished = &mut server => {
+            finished.map_err(ServeError::Serve)?;
+            // With nothing in flight the server can finish in the same instant the reason
+            // arrives, and `select!` may pick this branch; the reason must not be lost to that.
+            reason.try_recv().unwrap_or(Stop::Requested)
+        }
+        reason = &mut reason => {
+            // In-flight requests may finish, but only for so long: without a deadline on
+            // queries, one that never ends would otherwise keep the process alive after it was
+            // told to stop.
+            match tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await {
+                Ok(finished) => finished.map_err(ServeError::Serve)?,
+                Err(_) => tracing::warn!(
+                    grace = ?SHUTDOWN_GRACE,
+                    "requests were still running when the grace period ended; stopping anyway"
+                ),
+            }
+            reason.unwrap_or(Stop::Requested)
+        }
+    };
+    match reason {
+        Stop::Requested => Ok(()),
+        Stop::Exhausted => Err(ServeError::Exhausted),
+    }
+}
+
+/// How long in-flight requests may run on after the process is asked to stop.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// Why a server is stopping.
+enum Stop {
+    /// A signal asked it to.
+    Requested,
+    /// Too many queries were abandoned at their deadline; see
+    /// [`crate::service::MAX_ABANDONED_QUERIES`].
+    Exhausted,
+}
+
+/// Resolves when the server should stop, saying why.
+async fn stop_reason(service: Option<Arc<Service>>) -> Stop {
+    let exhausted = async {
+        match &service {
+            Some(service) => service.exhausted().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = shutdown_requested() => Stop::Requested,
+        () = exhausted => Stop::Exhausted,
+    }
 }
 
 /// Re-reads the knowledge base whenever the process is sent `SIGHUP`.
@@ -124,6 +183,8 @@ pub enum ServeError {
         cause: io::Error,
     },
     Serve(io::Error),
+    /// Too many queries were abandoned at their deadline to keep going.
+    Exhausted,
 }
 
 impl fmt::Display for ServeError {
@@ -133,6 +194,7 @@ impl fmt::Display for ServeError {
                 write!(f, "could not bind to {address}: {cause}")
             }
             ServeError::Serve(cause) => write!(f, "the server stopped: {cause}"),
+            ServeError::Exhausted => f.write_str(crate::service::EXHAUSTED),
         }
     }
 }
@@ -141,6 +203,7 @@ impl std::error::Error for ServeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ServeError::Bind { cause, .. } | ServeError::Serve(cause) => Some(cause),
+            ServeError::Exhausted => None,
         }
     }
 }
