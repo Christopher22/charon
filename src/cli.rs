@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::http::assets::{StaticError, StaticFiles};
 use crate::service::{Config, Origin, Service};
 use crate::{http, mcp};
 
@@ -34,7 +35,7 @@ pub enum Command {
     /// Load the knowledge base, report what it exposes, and exit.
     Check(CheckArgs),
     /// Print the OpenAPI 3.1 document for the knowledge base and exit.
-    Openapi(CheckArgs),
+    Openapi(OpenapiArgs),
 }
 
 /// The knowledge base and how to treat it — shared by every subcommand.
@@ -93,12 +94,80 @@ impl Listen {
     }
 }
 
+/// A folder of static files to serve beside the REST interface.
+#[derive(Debug, Args, PartialEq)]
+pub struct StaticArgs {
+    /// Also serve the files in DIR, from `/`, wherever the API does not answer — a frontend on
+    /// the same origin as the API needs no CORS.
+    ///
+    /// Read into memory at startup and again on SIGHUP. Hidden files and symlinks leading out of
+    /// DIR are never served. A file whose path a predicate or collection also answers is an
+    /// error. With a root `index.html`, `/` serves it unless the request accepts only JSON.
+    #[arg(long = "static", value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// The most bytes DIR may hold, e.g. `64M` or `1G`. A guard against pointing --static at the
+    /// wrong folder.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "64M",
+        value_parser = parse_size,
+        requires = "dir"
+    )]
+    pub static_max_bytes: u64,
+}
+
+impl StaticArgs {
+    /// Reads the folder, if one was given, and checks it against `service`'s catalog.
+    fn load(&self, service: &Service) -> Result<Option<Arc<StaticFiles>>, StaticError> {
+        let Some(dir) = &self.dir else {
+            return Ok(None);
+        };
+        let files = StaticFiles::load(dir, self.static_max_bytes)?;
+        files.check(&service.catalog())?;
+        let snapshot = files.snapshot();
+        tracing::info!(
+            files = snapshot.len(),
+            bytes = snapshot.bytes(),
+            index = snapshot.has_index(),
+            root = %dir.display(),
+            "static files loaded"
+        );
+        Ok(Some(Arc::new(files)))
+    }
+}
+
+/// Reads a size such as `65536`, `512K`, `64M`, `64MiB` or `1G`; the units are binary.
+fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number: u64 = number
+        .parse()
+        .map_err(|_| format!("`{text}` is not a size; try 64M"))?;
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        _ => return Err(format!("`{unit}` is not a unit; use K, M or G")),
+    };
+    number
+        .checked_mul(1 << shift)
+        .ok_or_else(|| format!("`{text}` is too large"))
+}
+
 #[derive(Debug, Args, PartialEq)]
 pub struct HttpArgs {
     #[command(flatten)]
     pub source: Source,
     #[command(flatten)]
     pub listen: Listen,
+    #[command(flatten)]
+    pub assets: StaticArgs,
 }
 
 #[derive(Debug, Args, PartialEq)]
@@ -116,6 +185,15 @@ pub struct McpArgs {
 
 #[derive(Debug, Args, PartialEq)]
 pub struct CheckArgs {
+    #[command(flatten)]
+    pub source: Source,
+    /// Checked against the knowledge base exactly as `charon http` would, so a clash fails here.
+    #[command(flatten)]
+    pub assets: StaticArgs,
+}
+
+#[derive(Debug, Args, PartialEq)]
+pub struct OpenapiArgs {
     #[command(flatten)]
     pub source: Source,
 }
@@ -180,6 +258,15 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     service.path().display()
                 ),
             }
+            if let Some(files) = args.assets.load(&service)? {
+                let snapshot = files.snapshot();
+                println!(
+                    "{} static file(s), {} byte(s), served from {}",
+                    snapshot.len(),
+                    snapshot.bytes(),
+                    files.root().display()
+                );
+            }
             Ok(())
         }
         Command::Openapi(args) => {
@@ -191,10 +278,19 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Http(args) => {
             let service = Arc::new(open(&args.source)?);
             report(&service);
+            let files = args.assets.load(&service)?;
+            let router = match &files {
+                Some(files) => {
+                    files.guard(&service);
+                    http::routes_with_files(Arc::clone(&service), Arc::clone(files))
+                }
+                None => http::routes(Arc::clone(&service)),
+            };
             block_on(http::serve_reloadable(
-                http::routes(Arc::clone(&service)),
+                router,
                 args.listen.address(),
                 Some(Arc::clone(&service)),
+                files,
             ))?;
             Ok(())
         }
@@ -209,6 +305,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                     mcp::routes(server),
                     args.listen.address(),
                     Some(service),
+                    None,
                 ))?;
             }
             Ok(())
@@ -399,7 +496,8 @@ mod tests {
             let source = match parse(&arguments).unwrap().command {
                 Command::Http(args) => args.source,
                 Command::Mcp(args) => args.source,
-                Command::Check(args) | Command::Openapi(args) => args.source,
+                Command::Check(args) => args.source,
+                Command::Openapi(args) => args.source,
             };
             assert!(source.persist, "{arguments:?}");
             assert_eq!(source.config(), Config::persisting(true));
@@ -459,5 +557,53 @@ mod tests {
             parse(&["check", "kb.pl", "--log", "warn"]).unwrap().log,
             "warn"
         );
+    }
+
+    #[test]
+    fn static_files_belong_to_http_and_check() {
+        let Command::Http(args) = parse(&["http", "kb.pl", "--static", "site"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected the http subcommand");
+        };
+        assert_eq!(args.assets.dir, Some(PathBuf::from("site")));
+        assert_eq!(args.assets.static_max_bytes, 64 * 1024 * 1024);
+
+        let Command::Check(args) = parse(&[
+            "check",
+            "kb.pl",
+            "--static",
+            "site",
+            "--static-max-bytes",
+            "1G",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected the check subcommand");
+        };
+        assert_eq!(args.assets.static_max_bytes, 1 << 30);
+
+        // MCP serves no REST, and `openapi` describes only the API.
+        assert!(parse(&["mcp", "kb.pl", "--static", "site"]).is_err());
+        assert!(parse(&["openapi", "kb.pl", "--static", "site"]).is_err());
+        // A limit with nothing to limit is a mistake worth naming.
+        assert!(parse(&["http", "kb.pl", "--static-max-bytes", "1M"]).is_err());
+        let Command::Http(args) = parse(&["http", "kb.pl"]).unwrap().command else {
+            panic!("expected the http subcommand");
+        };
+        assert_eq!(args.assets.dir, None);
+    }
+
+    #[test]
+    fn sizes_read_binary_units() {
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert_eq!(parse_size("512K"), Ok(512 << 10));
+        assert_eq!(parse_size("64MiB"), Ok(64 << 20));
+        assert_eq!(parse_size("2g"), Ok(2 << 30));
+        assert!(parse_size("M").is_err());
+        assert!(parse_size("12 parsecs").is_err());
+        assert!(parse_size("99999999999999G").is_err());
     }
 }

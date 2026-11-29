@@ -12,12 +12,14 @@ use tokio::net::TcpListener;
 
 use crate::service::Service;
 
+use super::assets::StaticFiles;
+
 /// Serves `router` on `address` until the process is asked to shut down.
 ///
 /// In-flight requests are allowed to finish: a `SIGINT` in the middle of a Prolog query that is
 /// about to `assertz` should not take the answer — or the file write that follows it — with it.
 pub async fn serve(router: Router, address: SocketAddr) -> Result<(), ServeError> {
-    serve_reloadable(router, address, None).await
+    serve_reloadable(router, address, None, None).await
 }
 
 /// [`serve`], with `SIGHUP` re-reading the knowledge base from disk.
@@ -26,10 +28,14 @@ pub async fn serve(router: Router, address: SocketAddr) -> Result<(), ServeError
 /// let anyone who can reach the port force a re-read of the file — and a reload is the one
 /// operation that can change what every subsequent request answers. A signal can only be sent by
 /// someone who can already signal the process.
+///
+/// With `files`, the signal re-reads the static folder too, and the two are swapped in together
+/// or not at all ([`StaticFiles::reload`]).
 pub async fn serve_reloadable(
     router: Router,
     address: SocketAddr,
     service: Option<Arc<Service>>,
+    files: Option<Arc<StaticFiles>>,
 ) -> Result<(), ServeError> {
     let listener = TcpListener::bind(address)
         .await
@@ -47,7 +53,7 @@ pub async fn serve_reloadable(
     tracing::info!(address = %bound, "listening");
 
     if let Some(service) = &service {
-        tokio::spawn(reload_on_hangup(Arc::clone(service)));
+        tokio::spawn(reload_on_hangup(Arc::clone(service), files));
     }
 
     // The reason for stopping travels out of the shutdown future, which axum owns.
@@ -119,7 +125,7 @@ async fn stop_reason(service: Option<Arc<Service>>) -> Stop {
 /// catalog in place, so a half-saved file degrades to "the last good version keeps serving"
 /// rather than to a dead server.
 #[cfg(unix)]
-async fn reload_on_hangup(service: Arc<Service>) {
+async fn reload_on_hangup(service: Arc<Service>, files: Option<Arc<StaticFiles>>) {
     let Ok(mut hangup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
     else {
         tracing::warn!("cannot listen for SIGHUP; reloading on signal is unavailable");
@@ -129,7 +135,11 @@ async fn reload_on_hangup(service: Arc<Service>) {
 
     while hangup.recv().await.is_some() {
         tracing::info!(path = %service.path().display(), "reloading on SIGHUP");
-        match service.reload() {
+        let reloaded = match &files {
+            Some(files) => files.reload(&service),
+            None => service.reload(),
+        };
+        match reloaded {
             Ok(()) => {
                 let catalog = service.catalog();
                 tracing::info!(
@@ -147,7 +157,7 @@ async fn reload_on_hangup(service: Arc<Service>) {
 }
 
 #[cfg(not(unix))]
-async fn reload_on_hangup(_service: Arc<Service>) {}
+async fn reload_on_hangup(_service: Arc<Service>, _files: Option<Arc<StaticFiles>>) {}
 
 /// Resolves when the process is asked to stop, by `SIGINT` or (on Unix) `SIGTERM`.
 async fn shutdown_requested() {

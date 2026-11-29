@@ -15,7 +15,7 @@ mod schema;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -131,6 +131,14 @@ pub struct Outcome {
     pub truncated: bool,
 }
 
+/// A condition an adapter places on every catalog this service swaps in.
+///
+/// The service knows nothing about what an adapter serves besides the catalog, so it cannot tell
+/// on its own whether a new revision clashes with it. An adapter that serves something else on
+/// the same paths — the HTTP adapter's static files — says so here, and a reload it refuses
+/// leaves the previous catalog in place, exactly as a reload that failed to build does.
+pub type Admission = Box<dyn Fn(&Catalog) -> Result<(), String> + Send + Sync>;
+
 /// Bundles the knowledge base with the dynamic predicates to mirror back into its source file
 /// after every request, when persistence is enabled.
 struct Persistence {
@@ -168,6 +176,8 @@ pub struct Service {
     config: SharedConfig,
     catalog: RwLock<Arc<Catalog>>,
     persistence: Option<Mutex<Persistence>>,
+    /// Asked by [`Service::reload`] before a new catalog is swapped in. Set at most once.
+    admission: OnceLock<Admission>,
 }
 
 impl Service {
@@ -197,6 +207,7 @@ impl Service {
             catalog: RwLock::new(Arc::new(catalog)),
             config,
             persistence,
+            admission: OnceLock::new(),
         })
     }
 
@@ -231,21 +242,51 @@ impl Service {
     /// On failure the existing catalog is left in place, so a bad edit degrades to "the last good
     /// version keeps serving" rather than to a dead server.
     pub fn reload(&self) -> Result<(), StartupError> {
+        self.reload_with(|catalog| match self.admission.get() {
+            Some(admit) => admit(catalog),
+            None => Ok(()),
+        })
+    }
+
+    /// [`Service::reload`], with `admit` deciding whether the new catalog may be swapped in in
+    /// place of the installed [`Admission`].
+    ///
+    /// `admit` runs after the catalog was built and immediately before it is swapped in, while
+    /// the persistence lock is held. Whatever it returns is kept alive across the swap and then
+    /// handed back, so an adapter that replaces something of its own in the same step can return
+    /// the guard that keeps readers out until both are in place.
+    pub fn reload_with<T>(
+        &self,
+        admit: impl FnOnce(&Catalog) -> Result<T, String>,
+    ) -> Result<T, StartupError> {
         let knowledge_base = KnowledgeBase::load(&self.path).map_err(StartupError::Io)?;
         let catalog = Catalog::build(&knowledge_base, &self.config)?;
 
         // The catalog is swapped while the persistence lock is held, so a query that finishes
         // against the old machine sees either both the old file and the old catalog or both new
         // ones — never the new file with a catalog that still looks current.
-        let persistence = self.persistence.as_ref().map(|persistence| {
-            let mut persistence = persistence.lock();
+        let mut persistence = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.lock());
+        let admitted = admit(&catalog).map_err(StartupError::Refused)?;
+        if let Some(persistence) = persistence.as_mut() {
             persistence.dynamic_predicates = knowledge_base.dynamic_predicates();
             persistence.knowledge_base = knowledge_base;
-            persistence
-        });
+        }
         *self.catalog.write() = Arc::new(catalog);
         drop(persistence);
-        Ok(())
+        Ok(admitted)
+    }
+
+    /// Installs the condition every later [`Service::reload`] must meet. The current catalog is
+    /// not re-checked: the caller has just checked it, before deciding to serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission back if one was already installed.
+    pub fn set_admission(&self, admission: Admission) -> Result<(), Admission> {
+        self.admission.set(admission)
     }
 
     /// Resolves once so many queries have been abandoned that the process should stop. Never
@@ -490,6 +531,9 @@ pub enum StartupError {
     Io(crate::prolog::Error),
     /// The source loaded, but does not describe a coherent set of operations.
     Catalog(CatalogError),
+    /// The catalog is sound, but an adapter refused it: it clashes with something else the
+    /// adapter serves. See [`Admission`].
+    Refused(String),
 }
 
 impl From<CatalogError> for StartupError {
@@ -503,6 +547,7 @@ impl fmt::Display for StartupError {
         match self {
             StartupError::Io(error) => write!(f, "{error}"),
             StartupError::Catalog(error) => write!(f, "{error}"),
+            StartupError::Refused(reason) => f.write_str(reason),
         }
     }
 }
@@ -512,6 +557,7 @@ impl std::error::Error for StartupError {
         match self {
             StartupError::Io(error) => Some(error),
             StartupError::Catalog(error) => Some(error),
+            StartupError::Refused(_) => None,
         }
     }
 }
