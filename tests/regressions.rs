@@ -471,6 +471,51 @@ async fn asserted_facts_reach_the_file_when_persistence_is_on() {
 }
 
 #[test]
+fn only_a_changing_operation_syncs_the_file() {
+    // The defect this pins: under `--persist` every call — a read of a zero-arity predicate, a
+    // collection `GET` — compared every dynamic fact with the file afterwards, so reads cost
+    // time in proportion to the knowledge base (~450 ms at 4,000 facts). Now only an operation
+    // with a changing verb prefix syncs. An unprefixed predicate that writes anyway is
+    // reported at startup, and its change is saved by the next sync.
+    let persisting = Persisting::source(
+        "sync_gate",
+        ":- dynamic(seen/1).\nseen(a).\n\n\
+         %! remember(+X:atom) is det.\nremember(X) :- assertz(seen(X)).\n\n\
+         %! put_seen(+X:atom) is det.\nput_seen(X) :- assertz(seen(X)).\n",
+    );
+    let service = &persisting.service;
+    assert_eq!(service.stray_writers(), vec!["remember".to_string()]);
+
+    let catalog = service.catalog();
+    let argument = |value: &str| {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("X".into(), json!(value));
+        arguments
+    };
+    service
+        .call_blocking(&catalog, "remember", &argument("b"))
+        .unwrap();
+    assert!(!persisting.scratch.read().contains("seen(b)."));
+
+    service
+        .call_blocking(&catalog, "put_seen", &argument("c"))
+        .unwrap();
+    let on_disk = persisting.scratch.read();
+    assert!(on_disk.contains("seen(b)."), "{on_disk}");
+    assert!(on_disk.contains("seen(c)."), "{on_disk}");
+}
+
+#[test]
+fn no_stray_writers_are_reported_without_persistence() {
+    let scratch = Scratch::new(
+        "sync_gate_read_only",
+        ":- dynamic(seen/1).\n%! remember(+X:atom) is det.\nremember(X) :- assertz(seen(X)).\n",
+    );
+    let service = Service::open(&scratch.0, Config::default()).expect("should start");
+    assert!(service.stray_writers().is_empty());
+}
+
+#[test]
 fn persisting_to_a_file_that_cannot_be_written_fails_at_startup() {
     let scratch = Scratch::new("persist_readonly", "%! ready is semidet.\nready.\n");
     let mut permissions = fs::metadata(&scratch.0).unwrap().permissions();

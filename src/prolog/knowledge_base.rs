@@ -13,6 +13,15 @@ use super::{Interpreter, ModuleDoc, Predicate, Type};
 pub struct KnowledgeBase {
     path: PathBuf,
     source: String,
+    /// The canonical rendering of each fact line [`Self::persist`] has compared, keyed by
+    /// predicate and then by the line's term text; `None` for a line that does not read back as
+    /// a fact of that predicate.
+    ///
+    /// Canonicalising costs a Prolog query per line, and without this every sync would pay it
+    /// for every fact line in the file. Keyed by text rather than position, it needs no
+    /// invalidation: lines move as facts are inserted and removed, but a given text always
+    /// canonicalises the same way for the life of this value — which ends on a reload.
+    canonical: HashMap<(String, usize), HashMap<String, Option<String>>>,
 }
 
 impl KnowledgeBase {
@@ -23,6 +32,7 @@ impl KnowledgeBase {
         Ok(KnowledgeBase {
             path: path.to_path_buf(),
             source,
+            canonical: HashMap::new(),
         })
     }
 
@@ -63,6 +73,13 @@ impl KnowledgeBase {
     pub fn is_self_modifying(&self) -> bool {
         const CHANGERS: [&str; 5] = ["assertz", "asserta", "retractall", "retract", "abolish"];
         CHANGERS.iter().any(|changer| self.source.contains(changer))
+    }
+
+    /// The predicates (`name`, `arity`) with a clause that calls `assertz`, `asserta`, `retract`,
+    /// `retractall` or `abolish` directly in its body. Best effort: a change made through a
+    /// helper is attributed to the helper alone.
+    pub fn direct_writers(&self) -> Vec<(String, usize)> {
+        persistence::direct_writers(&self.source)
     }
 
     /// The predicates the source documents with a `%!` PlDoc comment.
@@ -148,22 +165,54 @@ impl KnowledgeBase {
             .map(|(index, _)| index)
             .collect();
 
-        let mut unmatched = persistence::live_facts(interpreter, predicate);
+        let live = persistence::live_facts(interpreter, predicate);
+        let mut available: HashMap<&str, usize> = HashMap::new();
+        for fact in &live {
+            *available.entry(fact.as_str()).or_default() += 1;
+        }
+
+        let cache = self
+            .canonical
+            .entry((predicate.name.clone(), predicate.arity))
+            .or_default();
+        let mut matched: HashMap<String, usize> = HashMap::new();
         let mut kept: HashSet<usize> = HashSet::new();
         for &index in &fact_lines {
             let term = lines[index].trim().trim_end_matches('.');
-            let Some(canonical) = persistence::canonicalize(interpreter, predicate, term) else {
+            let canonical = cache
+                .entry(term.to_string())
+                .or_insert_with(|| persistence::canonicalize(interpreter, predicate, term));
+            let Some(canonical) = canonical else {
                 kept.insert(index);
                 continue;
             };
-            if let Some(position) = unmatched.iter().position(|fact| *fact == canonical) {
-                unmatched.remove(position);
+            if let Some(count) = available.get_mut(canonical.as_str())
+                && *count > 0
+            {
+                *count -= 1;
+                *matched.entry(canonical.clone()).or_default() += 1;
                 kept.insert(index);
+            }
+        }
+
+        // The live facts no line accounts for, in live order: each line matched the earliest
+        // occurrence of its fact still unclaimed.
+        let mut unmatched: Vec<String> = Vec::new();
+        for fact in live {
+            match matched.get_mut(&fact) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => unmatched.push(fact),
             }
         }
 
         if unmatched.is_empty() && kept.len() == fact_lines.len() {
             return false;
+        }
+
+        // Every line written below is a live fact's own rendering, so its canonical form is
+        // already known and need not be asked of the machine.
+        for fact in &unmatched {
+            cache.insert(fact.clone(), Some(fact.clone()));
         }
 
         let removed: Vec<usize> = fact_lines
@@ -176,6 +225,7 @@ impl KnowledgeBase {
             .into_iter()
             .zip(unmatched.drain(..in_place))
             .collect();
+        let fact_line_set: HashSet<usize> = fact_lines.iter().copied().collect();
 
         // Appended after the predicate's last fact line even when that line is itself being
         // removed: skipping the insertion along with the removal would lose the asserted fact of
@@ -184,7 +234,7 @@ impl KnowledgeBase {
         let mut rewritten: Vec<String> = Vec::with_capacity(lines.len() + unmatched.len());
         let mut appended = false;
         for (index, line) in lines.iter().enumerate() {
-            if !fact_lines.contains(&index) || kept.contains(&index) {
+            if !fact_line_set.contains(&index) || kept.contains(&index) {
                 rewritten.push((*line).to_string());
             } else if let Some(fact) = replacements.get(&index) {
                 rewritten.push(format!("{fact}."));
@@ -408,6 +458,50 @@ mod tests {
             !after_second.contains("role(\"Chairperson\")."),
             "{after_second}"
         );
+    }
+
+    #[test]
+    fn the_canonical_cache_does_not_change_what_is_written() {
+        // A knowledge base that has synced before answers from its cache; one loaded fresh from
+        // the same text canonicalises every line anew. After every step, both must agree on the
+        // file — through quoting, duplicates, empty strings and in-place edits.
+        let file = TempFile::new(
+            "cache",
+            ":- dynamic(note/2).\n\n\
+             %! note(-K:atom, -V:string) is multi.\n\
+             note(a, \"one\").\nnote('it''s', \"two\").\nnote(b, \"\").\nnote(b, \"\").\n\
+             note( c ,  \"spaced\" ).\n",
+        );
+        let mut cached = KnowledgeBase::load(&file.0).unwrap();
+        let interpreter = cached.parse();
+        let dynamic = cached.dynamic_predicates();
+        assert!(!cached.persist(&interpreter, &dynamic).unwrap());
+
+        let steps = [
+            "assertz(note(d, \"four\")).",
+            "retract(note(b, [])).",
+            "retract(note('it\\'s', _)), assertz(note('it\\'s', \"changed\")).",
+            "assertz(note(e, [])).",
+            "true.",
+            "retract(note(c, _)).",
+            "retract(note(d, _)), assertz(note(d, \"four\")).",
+            "retractall(note(b, _)).",
+        ];
+        for step in steps {
+            let before = TempFile::new("cache_fresh", cached.source());
+            interpreter.query(step).unwrap();
+            cached.persist(&interpreter, &dynamic).unwrap();
+
+            let mut fresh = KnowledgeBase::load(&before.0).unwrap();
+            fresh.persist(&interpreter, &dynamic).unwrap();
+            assert_eq!(cached.source(), fresh.source(), "after `{step}`");
+            assert_eq!(file.read(), cached.source(), "after `{step}`");
+        }
+        let text = cached.source();
+        assert!(text.contains("note('it\\'s',\"changed\")."), "{text}");
+        assert!(text.contains("note(e,\"\")."), "{text}");
+        assert!(!text.contains("note(b,"), "{text}");
+        assert!(!text.contains("note( c"), "{text}");
     }
 
     #[test]

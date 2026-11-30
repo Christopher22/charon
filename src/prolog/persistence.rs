@@ -209,6 +209,118 @@ fn count_arguments(arguments: &str) -> usize {
     count
 }
 
+/// The predicates (`name`, `arity`) with at least one clause whose body calls a database-changing
+/// builtin directly — `assertz`, `asserta`, `retract`, `retractall` or `abolish`.
+///
+/// Best effort, and deliberately so: it reads the text of each clause, not its meaning. A change
+/// made through a helper predicate is attributed to the helper, not to its callers. Comments and
+/// quoted text are skipped, so a `retract` mentioned in either does not count. A clause head
+/// whose functor needs quoting is not recognised.
+pub(super) fn direct_writers(source: &str) -> Vec<(String, usize)> {
+    const CHANGERS: [&str; 5] = ["assertz", "asserta", "retractall", "retract", "abolish"];
+    let mut writers: Vec<(String, usize)> = Vec::new();
+    for clause in clauses(source) {
+        let Some((head, body)) = split_neck(&clause) else {
+            continue;
+        };
+        let calls_a_changer = CHANGERS.iter().any(|changer| contains_word(body, changer));
+        if !calls_a_changer {
+            continue;
+        }
+        if let Some((name, arity)) = fact_line_indicator(&format!("{}.", head.trim()))
+            && !writers
+                .iter()
+                .any(|(known, n)| known == name && *n == arity)
+        {
+            writers.push((name.to_string(), arity));
+        }
+    }
+    writers
+}
+
+/// Splits `source` into clause texts, each without its terminating `.`, with comments removed
+/// and the contents of quoted text blanked out (the quotes themselves are kept), so that what
+/// remains can be searched for words and structure without tripping over either.
+fn clauses(source: &str) -> Vec<String> {
+    let characters: Vec<char> = source.chars().collect();
+    let mut clauses = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        let next = characters.get(index + 1).copied();
+        match character {
+            '%' => {
+                while index < characters.len() && characters[index] != '\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            '/' if next == Some('*') => {
+                index += 2;
+                while index < characters.len()
+                    && !(characters[index] == '*' && characters.get(index + 1) == Some(&'/'))
+                {
+                    index += 1;
+                }
+                index += 2;
+                continue;
+            }
+            // `0'c` is a character code, not the start of a quoted atom.
+            '0' if next == Some('\'') => {
+                current.push_str("0'_");
+                index += 3;
+                continue;
+            }
+            '\'' | '"' | '`' => {
+                current.push(character);
+                index += 1;
+                let mut escaped = false;
+                while index < characters.len() {
+                    let inner = characters[index];
+                    index += 1;
+                    match inner {
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        // A doubled quote is an escaped quote, not the end.
+                        _ if inner == character && characters.get(index) == Some(&character) => {
+                            index += 1;
+                        }
+                        _ if inner == character => break,
+                        _ => {}
+                    }
+                }
+                current.push(character);
+                continue;
+            }
+            '.' if next.is_none_or(|next| next.is_whitespace() || next == '%') => {
+                clauses.push(std::mem::take(&mut current));
+                index += 1;
+                continue;
+            }
+            _ => current.push(character),
+        }
+        index += 1;
+    }
+    clauses
+}
+
+/// A rule's head and body, split at its `:-`. `None` for a fact or a directive.
+fn split_neck(clause: &str) -> Option<(&str, &str)> {
+    let (head, body) = clause.split_once(":-")?;
+    (!head.trim().is_empty()).then_some((head, body))
+}
+
+/// Whether `word` occurs in `text` as a whole atom rather than as part of a longer one.
+fn contains_word(text: &str, word: &str) -> bool {
+    let is_atom_character = |character: char| character.is_alphanumeric() || character == '_';
+    text.match_indices(word).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + word.len()..].chars().next();
+        !before.is_some_and(is_atom_character) && !after.is_some_and(is_atom_character)
+    })
+}
+
 /// Asks the running `interpreter` for every fact currently satisfying `predicate`, each rendered
 /// as source text by [`DynamicPredicate::render_goal`] — the same rendering [`canonicalize`] uses
 /// for existing source lines, so the two are directly comparable.
@@ -331,6 +443,33 @@ mod tests {
         assert_eq!(fact_line_indicator("f('a, b')."), Some(("f", 1)));
         assert_eq!(fact_line_indicator(r"f('it\'s, fine')."), Some(("f", 1)));
         assert_eq!(fact_line_indicator("f(\"a, b\", c)."), Some(("f", 2)));
+    }
+
+    #[test]
+    fn direct_writers_are_the_rules_that_call_a_changer_in_their_body() {
+        let source = "\
+            :- dynamic(seen/1).\n\
+            % remember(X) :- assertz(seen(X)).\n\
+            remember(X) :-\n    assertz(seen(X)).\n\
+            forget(X, Y) :- retract(seen(X)), Y = 0'., true.\n\
+            clear :- retractall(seen(_)).\n\
+            quoted(X) :- X = 'assertz(seen(x))'.\n\
+            commented(X) :- /* retract(seen(X)) */ seen(X).\n\
+            longer(X) :- my_assertz_helper(X).\n\
+            helper_caller(X) :- remember(X).\n\
+            fact_mentioning(assertz).\n\
+            :- initialization(assertz(seen(boot))).\n\
+            again(X) :- seen(X), asserta(seen(X)).\n\
+            again(X) :- abolish(seen/1), X = \"done.\".\n";
+        assert_eq!(
+            direct_writers(source),
+            vec![
+                ("remember".to_string(), 1),
+                ("forget".to_string(), 2),
+                ("clear".to_string(), 0),
+                ("again".to_string(), 1),
+            ]
+        );
     }
 
     #[test]

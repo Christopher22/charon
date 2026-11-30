@@ -368,6 +368,14 @@ fn report(service: &Service) {
             "read-only: members cannot be added or removed; pass --persist to allow it",
         );
     }
+    for predicate in service.stray_writers() {
+        tracing::warn!(
+            %predicate,
+            "changes the knowledge base without a put_/post_/patch_/delete_ prefix: only \
+             prefixed operations write the file, so its changes are saved by the next one that \
+             runs (changes made through helper predicates are not detected)",
+        );
+    }
     for (collection, key) in service.shared_keys() {
         tracing::warn!(
             %collection,

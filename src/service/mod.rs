@@ -338,13 +338,23 @@ impl Service {
         let max_solutions = catalog.config().max_solutions;
         let answers = catalog.interpreter().query_bounded(&goal, max_solutions);
 
+        // Only after an operation that declares a change. A sync compares every dynamic fact
+        // with the file, so running it after reads made every read cost time in proportion to
+        // the knowledge base. The verb prefix is the same rule that decides whether an operation
+        // is exposed at all under `--persist`; an unprefixed predicate that writes anyway has its
+        // change written by the next sync, and `Service::stray_writers` names it at startup.
+        //
         // Runs regardless of the outcome: `assertz`/`retract` commit to the live machine as soon
         // as they run, even if a later goal in the same query fails or throws.
         //
         // Except when this catalog is no longer the current one. That is a query which outlived
         // its deadline: its caller was told it did not finish, and fresh machines have taken
         // writes since, which syncing this one would overwrite.
-        if let Some(persistence) = &self.persistence {
+        if let Some(persistence) = self
+            .persistence
+            .as_ref()
+            .filter(|_| operation.is_mutating())
+        {
             let mut persistence = persistence.lock();
             if self.catalog.read().revision() == catalog.revision() {
                 persistence.sync(catalog.interpreter());
@@ -368,6 +378,35 @@ impl Service {
             value: operation.shape_answers(answers)?,
             truncated,
         })
+    }
+
+    /// The predicates behind exposed read-only operations that call `assertz`/`retract`/… in
+    /// their own clauses, when persisting. Empty without `--persist`.
+    ///
+    /// Only an operation with a changing verb prefix syncs the file, so such a predicate's
+    /// change reaches the file only when the next changing operation runs. Best effort: a
+    /// change made through a helper predicate is not found.
+    pub fn stray_writers(&self) -> Vec<String> {
+        let Some(persistence) = &self.persistence else {
+            return Vec::new();
+        };
+        let writers = persistence.lock().knowledge_base.direct_writers();
+        let catalog = self.catalog();
+        let mut stray: Vec<String> = Vec::new();
+        for operation in catalog
+            .available()
+            .filter(|operation| !operation.is_mutating())
+        {
+            let name = operation.predicate_name();
+            let arity = operation.arguments().len();
+            let writes = writers
+                .iter()
+                .any(|(writer, n)| writer == name && *n == arity);
+            if writes && !stray.iter().any(|known| known == name) {
+                stray.push(name.to_string());
+            }
+        }
+        stray
     }
 
     /// The keys that more than one row of a collection shares, as `(collection, key)` with the

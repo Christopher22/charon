@@ -234,6 +234,35 @@ fn stdio_keeps_stdout_clean_when_a_line_is_not_json() {
 }
 
 #[test]
+fn check_warns_about_a_read_that_changes_the_knowledge_base_under_persist() {
+    // Only prefixed operations sync the file under `--persist`, so an unprefixed predicate that
+    // asserts would leave its change unsaved until the next one runs. Said up front, not found
+    // later in a file that is missing a fact.
+    let scratch = common::Scratch::new(
+        "cli_stray_writer",
+        ":- dynamic(seen/1).\n\n\
+         %! remember(+X:atom) is det.\nremember(X) :- assertz(seen(X)).\n\n\
+         %! put_seen(+X:atom) is det.\nput_seen(X) :- assertz(seen(X)).\n",
+    );
+    let path = scratch.0.to_str().unwrap();
+
+    let output = run(&["check", path, "--persist"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("remember"), "{stderr}");
+    assert!(stderr.contains("prefix"), "{stderr}");
+    assert!(!stderr.contains("put_seen"), "{stderr}");
+
+    // Without `--persist` nothing is written to the file at all, so there is nothing to warn of.
+    let output = run(&["check", path]);
+    assert!(
+        !stderr_of(&output).contains("remember"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
 fn check_names_the_operations_it_is_withholding() {
     // Forgetting `--persist` is by far the likeliest reason for an endpoint to go missing, so
     // the absence has to be diagnosable rather than mysterious — the same standard the
