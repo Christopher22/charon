@@ -390,3 +390,58 @@ mod retract {
         assert_eq!(bound(&results[3], "Names"), json!([]));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Quoted text: any character may sit between quotes
+// ---------------------------------------------------------------------------------------------
+
+mod quoted_text {
+    use charon::prolog::{Answer, Interpreter};
+    use serde_json::json;
+
+    /// Symbols, punctuation, dashes and typographic quotes — none of them letters, which is what
+    /// the grapheme lexer of scryer `6e50aa3d` checked for (`char::is_alphabetic`), so every one
+    /// of them aborted the consult. 0.5.0 loaded them; `46d96012` did not; Codeberg PR #3524
+    /// restored them. ISO 13211-1 lets a quoted token hold anything but its closing quote and an
+    /// unescaped `\`.
+    const TEXT: &str = "§ „x“ – ’ € ° ©";
+
+    fn bound(answers: &[Answer], variable: &str) -> serde_json::Value {
+        answers[0].binding(variable).cloned().expect("bound")
+    }
+
+    #[test]
+    fn non_letters_in_strings_and_quoted_atoms_consult_and_read_back() {
+        let source = format!("s(\"{TEXT}\").\na('{TEXT}').\nr :- \"„\" = [_].\n");
+        let interpreter = Interpreter::load(&source);
+
+        assert!(interpreter.consult_succeeded(), "the consult aborted");
+        assert_eq!(
+            bound(&interpreter.query("s(X).").unwrap(), "X"),
+            json!(TEXT)
+        );
+        assert_eq!(
+            bound(&interpreter.query("a(X).").unwrap(), "X"),
+            json!(TEXT)
+        );
+        assert_eq!(interpreter.query("r.").unwrap(), vec![Answer::True]);
+    }
+
+    #[test]
+    fn a_goal_scryer_cannot_parse_is_an_error_not_a_panic() {
+        // `run_query` `expect`s its parse. Before this was caught, the panic crossed the blocking
+        // task and every such request was reported as "the query did not finish".
+        let interpreter = Interpreter::load("ok.\n");
+
+        let error = interpreter.query("x('unterminated).").unwrap_err();
+        assert!(error.is_knowledge_base_fault(), "{error:?}");
+        assert!(
+            error.message.contains("could not parse"),
+            "{}",
+            error.message
+        );
+
+        // The machine was never touched, so it keeps answering.
+        assert_eq!(interpreter.query("ok.").unwrap(), vec![Answer::True]);
+    }
+}

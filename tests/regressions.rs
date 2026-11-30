@@ -343,6 +343,25 @@ async fn an_argument_containing_a_newline_does_not_end_the_term() {
     response.assert_json(&json!("line one\nline two"));
 }
 
+#[tokio::test]
+async fn an_argument_holding_symbols_and_typographic_quotes_round_trips() {
+    // Arguments are written into the goal as raw UTF-8. Under scryer `46d96012` the lexer took
+    // only letters between quotes, so `€` or `„` in a request made `run_query` panic, and the
+    // caller got a 500 "the query did not finish" for typing a currency sign.
+    const ECHO: &str = "%! echo_string(+In:string, -Out:string) is det.\necho_string(X, X).\n\
+                        %! echo_atom(+In:atom, -Out:atom) is det.\necho_atom(X, X).\n";
+    let scratch = Scratch::new("unicode_arguments", ECHO);
+    let service = Service::open(&scratch.0, Config::default()).expect("should start");
+    let server = axum_test::TestServer::new(charon::http::routes(std::sync::Arc::new(service)));
+
+    let text = "§ „x“ – ’ € ° ©";
+    for path in ["/echo_string", "/echo_atom"] {
+        let response = server.get(path).add_query_param("In", text).await;
+        response.assert_status_ok();
+        response.assert_json(&json!(text));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // D7 — a solution's shape does not depend on how many solutions there were.
 // ---------------------------------------------------------------------------------------------

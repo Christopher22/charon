@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -61,6 +62,24 @@ impl PrologError {
         PrologError {
             message: term::render(&raised),
             term: term::to_json(raised),
+        }
+    }
+
+    /// scryer could not read a goal Charon generated: `error(system_error(unparsable_goal),
+    /// Message)`. A `system_error`, so a 500 — no request can be rephrased around it.
+    fn unparsable_goal(goal: &str, payload: &(dyn std::any::Any + Send)) -> Self {
+        let cause = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("the parser panicked");
+        let detail = format!("{cause} (goal: {goal})");
+        PrologError {
+            message: format!("scryer could not parse the generated goal: {detail}"),
+            term: serde_json::json!({
+                "functor": "error",
+                "args": [{"functor": "system_error", "args": ["unparsable_goal"]}, detail],
+            }),
         }
     }
 
@@ -224,7 +243,8 @@ impl Interpreter {
     ///
     /// Callers are expected to have wrapped `goal` so that exceptions surface as a binding
     /// rather than propagating (see [`crate::service`]); an `Err` here therefore means something
-    /// escaped that wrapper, which leaves the machine in an unreliable state.
+    /// escaped that wrapper, which leaves the machine in an unreliable state — or that scryer
+    /// could not parse `goal` at all, which leaves it untouched.
     pub fn query(&self, goal: &str) -> Result<Vec<Answer>, PrologError> {
         self.query_bounded(goal, None).map(|(answers, _)| answers)
     }
@@ -248,7 +268,21 @@ impl Interpreter {
         max_solutions: Option<usize>,
     ) -> Result<(Vec<Answer>, bool), PrologError> {
         let mut guard = self.machine();
-        let stream = guard.0.run_query(goal);
+        // `run_query` parses the goal eagerly and `expect`s the result, so a goal scryer cannot
+        // read panics instead of returning an error. Charon generates every goal, so this means
+        // Charon and the lexer disagree about what a quoted token may hold (the 0.7 regression
+        // over `§`, `€`, `„`), and without this it surfaced as "the query did not finish". The
+        // panic happens before anything is written to the machine, which stays usable; nothing
+        // after the parse is covered, so a panic mid-answer still reaches the task boundary.
+        let machine = &mut guard.0;
+        // Moving `machine` into a local makes the closure `FnOnce`, so the stream it returns may
+        // keep the borrow; a plain reborrow would be inferred `FnMut` and could not.
+        let parse = move || {
+            let machine = machine;
+            machine.run_query(goal)
+        };
+        let stream = std::panic::catch_unwind(AssertUnwindSafe(parse))
+            .map_err(|payload| PrologError::unparsable_goal(goal, &*payload))?;
 
         let mut answers = Vec::new();
         let mut truncated = false;
