@@ -326,7 +326,9 @@ async fn symlinks_are_followed_only_inside_the_folder() {
         server.get("/leakdir/secret.txt").await.status_code(),
         StatusCode::NOT_FOUND
     );
+    // Both names for one directory are served, whichever `read_dir` happens to list first.
     assert_eq!(server.get("/alias/page.html").await.text(), "page");
+    assert_eq!(server.get("/real/page.html").await.text(), "page");
 }
 
 const SMALL: &str = "%! get_hello(-Greeting:atom) is det.\nget_hello(hi).\n";

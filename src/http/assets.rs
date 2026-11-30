@@ -195,15 +195,28 @@ impl Snapshot {
         }
 
         let mut snapshot = Snapshot::default();
-        // Directories still to read, as (canonical path, relative path). Canonical paths already
-        // read guard against a symlink loop inside the folder.
-        let mut pending = vec![(canonical_root.clone(), String::new())];
-        let mut visited = HashSet::new();
+        // Directories still to read, as (canonical path, relative path, canonical ancestors). A
+        // link back to an ancestor is a loop and is not followed. Deduplicating on the canonical
+        // path alone would be wrong: two names for one directory (`real/` and a link `alias` to
+        // it) must both be served, and which one survived would depend on `read_dir` order.
+        let mut pending = vec![(canonical_root.clone(), String::new(), Vec::<PathBuf>::new())];
+        // Directories read, bounded like files so links fanning out cannot walk forever.
+        let mut directories_read = 0usize;
 
-        while let Some((directory, relative)) = pending.pop() {
-            if !visited.insert(directory.clone()) {
+        while let Some((directory, relative, ancestors)) = pending.pop() {
+            if ancestors.contains(&directory) {
+                tracing::debug!(path = %directory.display(), "skipped: links back to an ancestor");
                 continue;
             }
+            directories_read += 1;
+            if directories_read > MAX_FILES {
+                return Err(StaticError::TooManyFiles {
+                    root: root.to_path_buf(),
+                    limit: MAX_FILES,
+                });
+            }
+            let mut lineage = ancestors;
+            lineage.push(directory.clone());
             let entries =
                 std::fs::read_dir(&directory).map_err(|cause| io_error(&directory, cause))?;
             for entry in entries {
@@ -247,7 +260,11 @@ impl Snapshot {
                     std::fs::metadata(&target).map_err(|cause| io_error(&path, cause))?;
 
                 if metadata.is_dir() {
-                    pending.push((target.canonicalize().unwrap_or(target), child));
+                    pending.push((
+                        target.canonicalize().unwrap_or(target),
+                        child,
+                        lineage.clone(),
+                    ));
                     continue;
                 }
                 if !metadata.is_file() {
