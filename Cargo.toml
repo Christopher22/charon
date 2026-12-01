@@ -1,6 +1,6 @@
 [package]
 name = "charon"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 description = "Expose a Prolog knowledge base as an HTTP/JSON API or as an MCP server, described by PlDoc comments."

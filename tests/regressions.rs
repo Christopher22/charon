@@ -1269,3 +1269,103 @@ mod report {
         });
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The 0.8.0 report: `--persist` rewrote rule-body lines as if they were facts.
+// ---------------------------------------------------------------------------------------------
+
+/// The write-back used to find a dynamic predicate's facts by reading each line on its own, so a
+/// rule's last goal on a line of its own — `    f(1).` — counted as a fact of `f/1`. Each test
+/// runs one of the report's cases over HTTP with `--persist` and checks the file afterwards,
+/// including that it still starts a server.
+mod report_0_8_0 {
+    use std::sync::Arc;
+
+    use axum_test::TestServer;
+    use charon::service::{Config, Service};
+    use serde_json::json;
+
+    use super::common::Persisting;
+
+    /// The report's knowledge base: a rule ending in a goal on `f/1`, then `body` as that goal.
+    fn knowledge_base(body: &str, facts: &str) -> String {
+        format!(
+            ":- dynamic(f/1).\n\n\
+             r :-\n    {body}.\n\n\
+             %! put_f(+X:integer) is det.\n%\n%   Adds f(X).\n%\n%   @arg X A value.\n\
+             put_f(X) :- assertz(f(X)).\n\n\
+             %! delete_f(+X:integer) is semidet.\n%\n%   Removes f(X).\n%\n%   @arg X A value.\n\
+             delete_f(X) :- retract(f(X)).\n\n\
+             %! get_f(-X:integer) is nondet.\n%\n%   Every f(X).\n%\n%   @arg X A value.\n\
+             get_f(X) :- f(X).\n\n\
+             %! get_r is semidet.\n%\n%   Whether r holds.\nget_r :- r.\n\n\
+             {facts}"
+        )
+    }
+
+    /// A fresh server over the file `persisting` left behind, as after a restart.
+    fn restarted(persisting: &Persisting) -> TestServer {
+        let service = Service::open(&persisting.scratch.0, Config::persisting(true))
+            .unwrap_or_else(|error| panic!("the persisted file should load: {error}"));
+        TestServer::new(charon::http::routes(Arc::new(service)))
+    }
+
+    #[tokio::test]
+    async fn retracting_a_fact_leaves_the_rule_body_line_that_looks_like_it() {
+        let persisting =
+            Persisting::source("report_080_retract", &knowledge_base("f(1)", "f(1).\n"));
+        let server = persisting.http();
+
+        server
+            .delete("/f")
+            .add_query_param("X", 1)
+            .await
+            .assert_status_ok();
+
+        assert_eq!(
+            persisting.scratch.read(),
+            knowledge_base("f(1)", ""),
+            "only the fact `f(1).` at the end may go"
+        );
+        restarted(&persisting)
+            .get("/f")
+            .await
+            .assert_json(&json!([]));
+    }
+
+    #[tokio::test]
+    async fn asserting_a_fact_leaves_a_rule_body_line_unchanged() {
+        let persisting = Persisting::source("report_080_overwrite", &knowledge_base("f(3)", ""));
+        let server = persisting.http();
+
+        server
+            .put("/f")
+            .json(&json!({"X": 2}))
+            .await
+            .assert_status_ok();
+
+        assert_eq!(persisting.scratch.read(), knowledge_base("f(3)", "f(2).\n"));
+        let restarted = restarted(&persisting);
+        restarted.get("/f").await.assert_json(&json!([2]));
+        // `r :- f(3).` still means that, so it fails rather than holding through `f(2)`.
+        restarted.get("/r").await.assert_json(&json!(false));
+    }
+
+    #[tokio::test]
+    async fn an_asserted_fact_survives_a_restart_although_a_rule_body_line_looks_like_it() {
+        let persisting = Persisting::source("report_080_lost", &knowledge_base("f(2)", ""));
+        let server = persisting.http();
+
+        server
+            .put("/f")
+            .json(&json!({"X": 2}))
+            .await
+            .assert_status_ok();
+
+        assert_eq!(persisting.scratch.read(), knowledge_base("f(2)", "f(2).\n"));
+        restarted(&persisting)
+            .get("/f")
+            .await
+            .assert_json(&json!([2]));
+    }
+}

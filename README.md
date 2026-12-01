@@ -230,8 +230,12 @@ the prefix.
 ### Persistence
 
 With `--persist`, `assertz` and `retract` against a `:- dynamic(name/arity).` predicate are
-mirrored back into the source file after every call. Only single-line ground fact clauses are
-rewritten; rules, multi-line clauses and anything else are left exactly as written. The file is
+mirrored back into the source file after every call. Only the predicate's facts are rewritten,
+each found as a whole clause (wherever its lines are, quoted functor or not), and only that
+clause's own text is edited: rules — including a body line that reads like a fact on its own —
+comments, and every other clause are left exactly as written. A removed fact's line goes when
+nothing else is left on it; new facts go on lines of their own after the predicate's last fact.
+The `dynamic` directive may span lines and use the list form `dynamic([a/1, b/2])`. The file is
 replaced atomically (write to a sibling temporary file, then rename), so an interrupted write
 cannot leave a truncated knowledge base. Charon checks the file is writable at startup rather
 than after the first change.

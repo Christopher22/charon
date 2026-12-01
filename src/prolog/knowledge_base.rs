@@ -147,25 +147,31 @@ impl KnowledgeBase {
     /// Brings the in-memory source text into line with `predicate`'s live facts. Returns whether
     /// anything changed.
     ///
-    /// Lines whose fact is no longer true and facts that are now true but have no line are
-    /// paired in order: each new fact takes the place of a removed line, so editing a fact keeps
-    /// it where the author put it — under its comment, and in the order that may carry meaning.
-    /// New facts left over are appended after the predicate's last fact line (or at end of
-    /// file); removed lines left over are deleted.
+    /// The file's facts of `predicate` are found as whole clauses by [`persistence::scan`] —
+    /// never by reading a line on its own, which would take a rule-body line `    f(1).` for a
+    /// fact and then delete or overwrite it. Clauses whose fact is no longer true and facts that
+    /// are now true but have no clause are paired in order: each new fact takes the place of a
+    /// removed clause, so editing a fact keeps it where the author put it — under its comment,
+    /// and in the order that may carry meaning. New facts left over go on lines of their own
+    /// after the line where the predicate's last fact ends (or at end of file); removed clauses
+    /// left over are deleted.
     ///
-    /// Only lines [`persistence::is_fact_line`] recognises are touched. A line that is a fact of
-    /// this predicate but cannot be read back as a term is *kept*: an unparseable line is a
-    /// reason to leave the author's text alone rather than delete it.
+    /// Only a fact clause's own text is edited: a comment or another clause sharing its lines
+    /// stays, and a line left holding nothing but whitespace is dropped. A fact of this predicate
+    /// that cannot be read back as a term is *kept*: an unparseable clause is a reason to leave
+    /// the author's text alone rather than delete it.
     fn sync(&mut self, interpreter: &Interpreter, predicate: &DynamicPredicate) -> bool {
-        let lines: Vec<&str> = self.source.lines().collect();
-        let fact_lines: Vec<usize> = lines
+        let scan = persistence::scan(&self.source);
+        let facts: Vec<&persistence::Clause> = scan
+            .clauses
             .iter()
-            .enumerate()
-            .filter(|(_, line)| persistence::is_fact_line(line, predicate))
-            .map(|(index, _)| index)
+            .filter(|clause| persistence::is_fact_of(&clause.code, predicate))
             .collect();
 
-        let live = persistence::live_facts(interpreter, predicate);
+        // A machine that cannot say what is true is no reason to rewrite the file.
+        let Some(live) = persistence::live_facts(interpreter, predicate) else {
+            return false;
+        };
         let mut available: HashMap<&str, usize> = HashMap::new();
         for fact in &live {
             *available.entry(fact.as_str()).or_default() += 1;
@@ -177,13 +183,13 @@ impl KnowledgeBase {
             .or_default();
         let mut matched: HashMap<String, usize> = HashMap::new();
         let mut kept: HashSet<usize> = HashSet::new();
-        for &index in &fact_lines {
-            let term = lines[index].trim().trim_end_matches('.');
+        for (position, clause) in facts.iter().enumerate() {
+            let term = clause.code.trim();
             let canonical = cache
                 .entry(term.to_string())
                 .or_insert_with(|| persistence::canonicalize(interpreter, predicate, term));
             let Some(canonical) = canonical else {
-                kept.insert(index);
+                kept.insert(position);
                 continue;
             };
             if let Some(count) = available.get_mut(canonical.as_str())
@@ -191,11 +197,11 @@ impl KnowledgeBase {
             {
                 *count -= 1;
                 *matched.entry(canonical.clone()).or_default() += 1;
-                kept.insert(index);
+                kept.insert(position);
             }
         }
 
-        // The live facts no line accounts for, in live order: each line matched the earliest
+        // The live facts no clause accounts for, in live order: each clause matched the earliest
         // occurrence of its fact still unclaimed.
         let mut unmatched: Vec<String> = Vec::new();
         for fact in live {
@@ -205,54 +211,116 @@ impl KnowledgeBase {
             }
         }
 
-        if unmatched.is_empty() && kept.len() == fact_lines.len() {
+        if unmatched.is_empty() && kept.len() == facts.len() {
             return false;
         }
 
-        // Every line written below is a live fact's own rendering, so its canonical form is
+        // Every clause written below is a live fact's own rendering, so its canonical form is
         // already known and need not be asked of the machine.
         for fact in &unmatched {
             cache.insert(fact.clone(), Some(fact.clone()));
         }
 
-        let removed: Vec<usize> = fact_lines
+        // Edits as (start, end, replacement) byte ranges of the source, in source order. Fact
+        // clauses never overlap, and the insertion point lies at or past the end of the last
+        // one, so the ranges are disjoint.
+        let removed: Vec<&persistence::Clause> = facts
             .iter()
-            .copied()
-            .filter(|index| !kept.contains(index))
+            .enumerate()
+            .filter(|(position, _)| !kept.contains(position))
+            .map(|(_, clause)| *clause)
             .collect();
         let in_place = removed.len().min(unmatched.len());
-        let replacements: HashMap<usize, String> = removed
-            .into_iter()
-            .zip(unmatched.drain(..in_place))
-            .collect();
-        let fact_line_set: HashSet<usize> = fact_lines.iter().copied().collect();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for (index, clause) in removed.iter().enumerate() {
+            let replacement = match index < in_place {
+                true => format!("{}.", unmatched[index]),
+                false => String::new(),
+            };
+            edits.push((clause.start, clause.end, replacement));
+        }
+        let appended = &unmatched[in_place..];
+        if !appended.is_empty() {
+            // On a line of its own after the line where the predicate's last fact ends — even
+            // when that fact is itself being removed: skipping the insertion along with the
+            // removal would lose the asserted fact of a retract-then-assert in one request. A
+            // break is a newline between clauses, so this never lands inside a rule or comment.
+            let after = facts.last().map_or(self.source.len(), |clause| clause.end);
+            let at = scan
+                .breaks
+                .iter()
+                .copied()
+                .find(|&at| at >= after)
+                .unwrap_or(self.source.len());
+            let mut text = String::new();
+            if at == self.source.len() && !self.source.is_empty() && !self.source.ends_with('\n') {
+                text.push('\n');
+            }
+            for fact in appended {
+                text.push_str(fact);
+                text.push_str(".\n");
+            }
+            edits.push((at, at, text));
+        }
 
-        // Appended after the predicate's last fact line even when that line is itself being
-        // removed: skipping the insertion along with the removal would lose the asserted fact of
-        // a retract-then-assert performed in one request.
-        let insert_after = fact_lines.last().copied();
-        let mut rewritten: Vec<String> = Vec::with_capacity(lines.len() + unmatched.len());
-        let mut appended = false;
-        for (index, line) in lines.iter().enumerate() {
-            if !fact_line_set.contains(&index) || kept.contains(&index) {
-                rewritten.push((*line).to_string());
-            } else if let Some(fact) = replacements.get(&index) {
-                rewritten.push(format!("{fact}."));
+        let mut rewritten = String::with_capacity(self.source.len());
+        // Where in `rewritten` a clause was removed without replacement, to tidy up after.
+        let mut holes: Vec<usize> = Vec::new();
+        let mut copied = 0;
+        for (start, end, replacement) in &edits {
+            rewritten.push_str(&self.source[copied..*start]);
+            if replacement.is_empty() && start != end {
+                holes.push(rewritten.len());
             }
-            if insert_after == Some(index) {
-                rewritten.extend(unmatched.iter().map(|fact| format!("{fact}.")));
-                appended = true;
-            }
+            rewritten.push_str(replacement);
+            copied = *end;
         }
-        if !appended {
-            rewritten.extend(unmatched.iter().map(|fact| format!("{fact}.")));
-        }
-        self.source = rewritten.join("\n");
+        rewritten.push_str(&self.source[copied..]);
+        self.source = tidy_holes(rewritten, &holes);
         if !self.source.ends_with('\n') {
             self.source.push('\n');
         }
         true
     }
+}
+
+/// Cleans up where clauses were removed from `text` (`holes`, byte offsets in ascending order):
+/// a line left holding only whitespace is dropped, and otherwise the whitespace that separated
+/// the removed clause from what remains on its line is taken out with it.
+fn tidy_holes(mut text: String, holes: &[usize]) -> String {
+    // Each affected line once, last first, so earlier offsets stay valid.
+    let mut lines: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &hole in holes {
+        let line_start = text[..hole].rfind('\n').map_or(0, |at| at + 1);
+        match lines.last_mut() {
+            Some((start, in_line)) if *start == line_start => in_line.push(hole),
+            _ => lines.push((line_start, vec![hole])),
+        }
+    }
+    for (line_start, in_line) in lines.into_iter().rev() {
+        let line_end = text[line_start..]
+            .find('\n')
+            .map_or(text.len(), |at| line_start + at);
+        if text[line_start..line_end].trim().is_empty() {
+            let through = (line_end + 1).min(text.len());
+            text.replace_range(line_start..through, "");
+            continue;
+        }
+        for hole in in_line.into_iter().rev() {
+            let before = &text[line_start..hole];
+            if before.trim().is_empty() {
+                // Removed from the start of the line: the gap after it goes, the indentation stays.
+                let gap = text[hole..]
+                    .find(|character: char| !character.is_whitespace() || character == '\n')
+                    .unwrap_or(text.len() - hole);
+                text.replace_range(hole..hole + gap, "");
+            } else {
+                let kept = before.trim_end().len();
+                text.replace_range(line_start + kept..hole, "");
+            }
+        }
+    }
+    text
 }
 
 /// Writes `contents` to `path` by way of a sibling temporary file and a rename.
@@ -438,6 +506,158 @@ mod tests {
         let on_disk = round_trip(&file, "assertz(example(c)).");
 
         assert!(on_disk.contains("example(X) :- other(X)."), "{on_disk}");
+    }
+
+    /// [`round_trip`], then asserts the file it left still consults completely.
+    fn round_trip_loads(file: &TempFile, goal: &str) -> String {
+        let on_disk = round_trip(file, goal);
+        let reloaded = KnowledgeBase::load(&file.0).unwrap().parse();
+        assert!(reloaded.consult_succeeded(), "no longer loads:\n{on_disk}");
+        on_disk
+    }
+
+    #[test]
+    fn a_retract_leaves_a_rule_body_line_that_looks_like_the_fact() {
+        // `    f(1).` read alone is a fact; it is the last goal of `r`. Deleting it left `r :-`
+        // with no body, and the file no longer loaded.
+        let file = TempFile::new(
+            "body_retract",
+            ":- dynamic(f/1).\n\nr :-\n    f(1).\n\nf(1).\n",
+        );
+        let on_disk = round_trip_loads(&file, "retract(f(1)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\n\nr :-\n    f(1).\n\n");
+    }
+
+    #[test]
+    fn an_assert_does_not_overwrite_a_rule_body_line() {
+        // Taken for the file's one fact `f(3)`, the body line was replaced by `f(2).` — the
+        // rule silently became `r :- f(2).`
+        let file = TempFile::new("body_assert", ":- dynamic(f/1).\nr :-\n    f(3).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\nr :-\n    f(3).\nf(2).\n");
+    }
+
+    #[test]
+    fn an_assert_is_written_although_a_rule_body_line_looks_like_it() {
+        // Taken for the asserted fact itself, the body line made the file look up to date, and
+        // the fact was gone after a restart.
+        let file = TempFile::new("body_lost", ":- dynamic(f/1).\nr :-\n    f(2).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\nr :-\n    f(2).\nf(2).\n");
+    }
+
+    #[test]
+    fn a_fact_inside_a_block_comment_is_not_a_fact() {
+        let file = TempFile::new("block_comment", ":- dynamic(f/1).\n/*\nf(9).\n*/\nf(1).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\n/*\nf(9).\n*/\nf(1).\nf(2).\n");
+    }
+
+    #[test]
+    fn new_facts_never_land_inside_a_clause_sharing_the_last_facts_line() {
+        let file = TempFile::new("shared_line", ":- dynamic(f/1).\nf(1). r :-\n    f(1).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\nf(1). r :-\n    f(1).\nf(2).\n");
+    }
+
+    #[test]
+    fn a_fact_spread_over_lines_is_matched_rather_than_duplicated() {
+        let file = TempFile::new("multi_line", ":- dynamic(f/2).\nf(\n  1,\n  2).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(3, 4)).");
+        assert_eq!(on_disk, ":- dynamic(f/2).\nf(\n  1,\n  2).\nf(3,4).\n");
+
+        let on_disk = round_trip_loads(&file, "retract(f(1, 2)).");
+        assert_eq!(on_disk, ":- dynamic(f/2).\nf(3,4).\n");
+    }
+
+    #[test]
+    fn a_fact_with_a_trailing_comment_is_matched_and_the_comment_kept() {
+        let file = TempFile::new(
+            "trailing_comment",
+            ":- dynamic(f/1).\nf(1). % the first\n    f(2). % the second\n",
+        );
+        let on_disk = round_trip_loads(&file, "assertz(f(3)).");
+        assert_eq!(
+            on_disk,
+            ":- dynamic(f/1).\nf(1). % the first\n    f(2). % the second\nf(3).\n"
+        );
+
+        let on_disk = round_trip_loads(&file, "retract(f(1)), retract(f(2)).");
+        assert_eq!(
+            on_disk,
+            ":- dynamic(f/1).\n% the first\n    % the second\nf(3).\n"
+        );
+    }
+
+    #[test]
+    fn only_the_changed_clause_of_a_shared_line_is_edited() {
+        let file = TempFile::new(
+            "same_line",
+            ":- dynamic(f/1).\ng(0). f(1). f(2). % note\nf(3). f(4).\n",
+        );
+        let on_disk = round_trip_loads(&file, "retract(f(1)), retract(f(3)), retract(f(4)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\ng(0). f(2). % note\n");
+
+        let on_disk = round_trip_loads(&file, "retract(f(2)), assertz(f(5)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\ng(0). f(5). % note\n");
+    }
+
+    #[test]
+    fn a_replaced_multi_line_fact_takes_its_place_on_one_line() {
+        let file = TempFile::new(
+            "replace_multi",
+            ":- dynamic(f/1).\n% first\nf(\n  1).\n% after\n",
+        );
+        let on_disk = round_trip_loads(&file, "retract(f(1)), assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\n% first\nf(2).\n% after\n");
+    }
+
+    #[test]
+    fn the_solutions_of_a_rule_are_not_written_as_facts() {
+        let file = TempFile::new(
+            "rule_solutions",
+            ":- dynamic(f/1).\nf(1).\nf(X) :- g(X).\ng(7).\n",
+        );
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(
+            on_disk,
+            ":- dynamic(f/1).\nf(1).\nf(2).\nf(X) :- g(X).\ng(7).\n"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_directive_spread_over_lines_is_persisted() {
+        let file = TempFile::new("multi_directive", ":- dynamic(\n    f/1\n).\nf(1).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(\n    f/1\n).\nf(1).\nf(2).\n");
+    }
+
+    #[test]
+    fn a_list_form_dynamic_directive_is_persisted() {
+        let file = TempFile::new("list_directive", ":- dynamic([f/1, g/1]).\ng(1).\n");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)), retract(g(1)).");
+        assert_eq!(on_disk, ":- dynamic([f/1, g/1]).\nf(2).\n");
+    }
+
+    #[test]
+    fn a_quoted_functor_is_matched_rather_than_duplicated() {
+        let file = TempFile::new("quoted_head", ":- dynamic('my fact'/1).\n'my fact'(1).\n");
+        let on_disk = round_trip_loads(&file, "assertz('my fact'(2)).");
+        assert_eq!(
+            on_disk,
+            ":- dynamic('my fact'/1).\n'my fact'(1).\n'my fact'(2).\n"
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_final_newline_gains_one_line_per_fact() {
+        let file = TempFile::new("no_newline", ":- dynamic(f/1).\nf(1).");
+        let on_disk = round_trip_loads(&file, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\nf(1).\nf(2).\n");
+
+        let empty = TempFile::new("no_facts", ":- dynamic(f/1).");
+        let on_disk = round_trip_loads(&empty, "assertz(f(2)).");
+        assert_eq!(on_disk, ":- dynamic(f/1).\nf(2).\n");
     }
 
     #[test]
